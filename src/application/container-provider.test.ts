@@ -1,6 +1,7 @@
 import { describe, test, expect } from 'bun:test';
 import 'reflect-metadata';
 import { OrbitFactory } from './orbit-factory';
+import { OrbitApplication } from './orbit-factory';
 import { Module } from '../decorators/module.decorator';
 import { Controller } from '../decorators/controller.decorator';
 import { Get } from '../decorators/http-methods.decorator';
@@ -62,6 +63,17 @@ describe('OrbitFactory DI wiring', () => {
 
     // Container itself resolves to the same instance (singleton).
     expect(await container.resolve(Container)).toBe(container);
+  });
+
+  test('the OrbitApplication instance is registered for DI (used by non-HTTP handlers)', async () => {
+    const app = await OrbitFactory.create(DiCheckModule, { logger: false });
+    const container = app.getContainer();
+
+    expect(container.has(OrbitApplication)).toBe(true);
+    expect(await container.resolve(OrbitApplication)).toBe(app);
+    expect(container.get(OrbitApplication)).toBe(app);
+
+    await app.close();
   });
 
   test('GET route receives the same container through DI', async () => {

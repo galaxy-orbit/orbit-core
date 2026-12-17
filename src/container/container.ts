@@ -148,7 +148,7 @@ export class Container {
       );
     }
 
-    const scope = this.getEffectiveScope(token, wrapper);
+    const scope = this.computeEffectiveScope(token, wrapper);
 
     if (scope === Scope.DEFAULT && wrapper.isResolved && wrapper.instance !== undefined) {
       return wrapper.instance;
@@ -190,11 +190,22 @@ export class Container {
   }
 
   /**
+   * Effective lifetime of a registered provider (REQUEST when it is or
+   * transitively depends on a REQUEST-scoped provider). Returns undefined for
+   * unknown tokens.
+   */
+  getEffectiveScope(token: InjectionToken): Scope | undefined {
+    const wrapper = this.providers.get(token);
+    if (!wrapper) return undefined;
+    return this.computeEffectiveScope(token, wrapper);
+  }
+
+  /**
    * Effective lifetime of a provider: a DEFAULT provider that (transitively)
    * depends on a REQUEST-scoped provider becomes REQUEST-scoped, matching
    * NestJS bubbling semantics and preventing cross-request singleton leaks.
    */
-  private getEffectiveScope(token: InjectionToken, wrapper: InstanceWrapper, seen = new Set<InjectionToken>()): Scope {
+  private computeEffectiveScope(token: InjectionToken, wrapper: InstanceWrapper, seen = new Set<InjectionToken>()): Scope {
     if (wrapper.scope !== Scope.DEFAULT) return wrapper.scope;
     const cached = this.effectiveScopeCache.get(token);
     if (cached) return cached;
@@ -204,9 +215,18 @@ export class Container {
     let scope: Scope = Scope.DEFAULT;
     for (const dep of this.getProviderDependencies(wrapper.provider)) {
       if (dep === token) continue;
+      // Injecting the REQUEST token makes a provider request-scoped, matching
+      // NestJS semantics: REQUEST is only available per request, so caching the
+      // instance as a singleton would leak the first request into every later
+      // one. REQUEST is bound in the per-request store, never registered as a
+      // provider, so there is no wrapper to inspect here.
+      if (dep === REQUEST) {
+        scope = Scope.REQUEST;
+        break;
+      }
       const depWrapper = this.providers.get(dep);
       if (!depWrapper) continue;
-      const depScope = this.getEffectiveScope(dep, depWrapper, seen);
+      const depScope = this.computeEffectiveScope(dep, depWrapper, seen);
       if (depScope === Scope.REQUEST) {
         scope = Scope.REQUEST;
         break;
@@ -221,7 +241,12 @@ export class Container {
   private getProviderDependencies(provider: Provider): InjectionToken[] {
     if (isFactoryProvider(provider)) return provider.inject || [];
     if (isClassProvider(provider)) return this.getClassDependencies(provider.useClass);
-    if (isValueProvider(provider) || isExistingProvider(provider)) return [];
+    // Aliases resolve their target through the container, so they must inherit
+    // the target's effective scope. Without this, a `useExisting` alias of a
+    // REQUEST-scoped provider is cached as a singleton and leaks the first
+    // request's instance to every later request.
+    if (isExistingProvider(provider)) return [provider.useExisting];
+    if (isValueProvider(provider)) return [];
     if (typeof provider === 'function') return this.getClassDependencies(provider);
     return [];
   }

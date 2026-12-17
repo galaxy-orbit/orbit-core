@@ -226,6 +226,99 @@ describe('Container — request scope (AsyncLocalStorage)', () => {
     });
   });
 
+  test('injecting REQUEST makes a provider request-scoped automatically', async () => {
+    const container = new Container();
+    @Injectable()
+    class UsesRequestToken {
+      constructor(@Inject(REQUEST) public readonly request: any) {}
+    }
+    container.register(UsesRequestToken);
+
+    expect(container.getEffectiveScope(UsesRequestToken)).toBe(Scope.REQUEST);
+
+    const r1 = await container.runWithRequestScope(async () => {
+      container.setRequestValue(REQUEST, { id: 'r1' });
+      return container.resolve(UsesRequestToken);
+    });
+    const r2 = await container.runWithRequestScope(async () => {
+      container.setRequestValue(REQUEST, { id: 'r2' });
+      return container.resolve(UsesRequestToken);
+    });
+
+    expect(r1).not.toBe(r2);
+    expect(r1.request).toEqual({ id: 'r1' });
+    expect(r2.request).toEqual({ id: 'r2' });
+  });
+
+  test('getEffectiveScope reports REQUEST for transitive dependencies and DEFAULT otherwise', async () => {
+    const container = new Container();
+    container.register(RequestScoped);
+    container.register(SingletonScoped);
+    container.register(DependsOnRequest);
+    container.register(DependsOnTransient);
+
+    expect(container.getEffectiveScope(RequestScoped)).toBe(Scope.REQUEST);
+    expect(container.getEffectiveScope(SingletonScoped)).toBe(Scope.DEFAULT);
+    expect(container.getEffectiveScope(DependsOnRequest)).toBe(Scope.REQUEST);
+    expect(container.getEffectiveScope(DependsOnTransient)).toBe(Scope.DEFAULT);
+    expect(container.getEffectiveScope('UNKNOWN_TOKEN')).toBeUndefined();
+  });
+
+  test('useExisting aliases inherit REQUEST scope and never leak across requests', async () => {
+    const container = new Container();
+    container.register(RequestScoped);
+    container.register({ provide: 'ALIAS_REQ', useExisting: RequestScoped });
+
+    const r1 = await container.runWithRequestScope(async () => {
+      container.setRequestValue(REQUEST, { id: 'r1' });
+      return container.resolve<any>('ALIAS_REQ');
+    });
+    const r2 = await container.runWithRequestScope(async () => {
+      container.setRequestValue(REQUEST, { id: 'r2' });
+      return container.resolve<any>('ALIAS_REQ');
+    });
+
+    expect(r1).not.toBe(r2);
+    expect(r1.request).toEqual({ id: 'r1' });
+    expect(r2.request).toEqual({ id: 'r2' });
+    expect(container.get('ALIAS_REQ')).toBeUndefined();
+  });
+
+  test('transitive REQUEST scope bubbles through a useExisting alias', async () => {
+    const container = new Container();
+    container.register(RequestScoped);
+    container.register({ provide: 'ALIAS_REQ', useExisting: RequestScoped });
+    @Injectable()
+    class UsesAlias {
+      constructor(@Inject('ALIAS_REQ') public readonly scoped: any) {}
+    }
+    container.register(UsesAlias);
+
+    const r1 = await container.runWithRequestScope(async () => {
+      container.setRequestValue(REQUEST, { id: 'r1' });
+      return container.resolve(UsesAlias);
+    });
+    const r2 = await container.runWithRequestScope(async () => {
+      container.setRequestValue(REQUEST, { id: 'r2' });
+      return container.resolve(UsesAlias);
+    });
+
+    expect(r1).not.toBe(r2);
+    expect(r1.scoped.request).toEqual({ id: 'r1' });
+    expect(r2.scoped.request).toEqual({ id: 'r2' });
+    expect(container.get(UsesAlias)).toBeUndefined();
+  });
+
+  test('useExisting aliases of singleton providers stay singletons', async () => {
+    const container = new Container();
+    container.register(SingletonScoped);
+    container.register({ provide: 'ALIAS_SINGLETON', useExisting: SingletonScoped });
+    const a = await container.resolve('ALIAS_SINGLETON');
+    const b = await container.resolve('ALIAS_SINGLETON');
+    expect(a).toBe(b);
+    expect(a).toBe(await container.resolve(SingletonScoped));
+  });
+
   test('circular dependency detection inside request scope', async () => {
     const container = new Container();
     @Injectable({ scope: Scope.REQUEST })

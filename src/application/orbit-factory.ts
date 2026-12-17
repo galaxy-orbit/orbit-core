@@ -649,6 +649,10 @@ export class OrbitFactory {
     const routes = await routeExplorer.explore(allControllers);
     
     const app = new OrbitApplication(container, options);
+    // Register the application instance itself so non-HTTP handlers (GraphQL,
+    // WebSockets, microservices) can read global enhancers registered
+    // imperatively via app.useGlobalGuards()/useGlobalInterceptors().
+    container.register({ provide: OrbitApplication, useValue: app });
     app.setAppEnhancerProviders(compiler.getAppEnhancerProviders());
     app.setRoutes(routes);
     
