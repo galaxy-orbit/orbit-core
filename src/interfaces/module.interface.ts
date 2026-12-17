@@ -15,6 +15,7 @@ export interface ModuleMetadata {
   controllers?: Type[];
   providers?: Provider[];
   exports?: (InjectionToken | Provider)[];
+  global?: boolean;
 }
 
 export interface DynamicModule extends ModuleMetadata {
@@ -31,5 +32,5 @@ export function forwardRef<T>(fn: () => T): ForwardReference<T> {
 }
 
 export function isForwardReference<T>(ref: any): ref is ForwardReference<T> {
-  return ref && typeof ref === 'object' && 'forwardRef' in ref;
+  return !!ref && typeof ref === 'object' && 'forwardRef' in ref;
 }

@@ -10,9 +10,6 @@ Part of the [Orbit framework](https://github.com/galaxy-orbit/packages) — a Ne
 ```bash
 bun add @galaxy-stack/orbit-core
 ```
-
-# @galaxy-stack/orbit-core
-
 ## Mô tả
 Package cốt lõi của Orbit framework, cung cấp nền tảng cho toàn bộ hệ thống.
 

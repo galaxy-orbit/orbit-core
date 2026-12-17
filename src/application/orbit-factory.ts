@@ -5,6 +5,11 @@ import type { DynamicModule } from '../interfaces/module.interface';
 import { Container } from '../container/container';
 import { ModuleScanner, ModuleCompiler } from '../module/module-scanner';
 import { RouteExplorer, RequestHandler, type RouteDefinition } from '../router/route-explorer';
+import {
+  createGlobalEnhancerRegistry,
+  type GlobalEnhancerRegistry,
+  type GlobalEnhancerTokens,
+} from '../pipeline/execution-pipeline';
 import type { 
   Middleware, 
   MiddlewareFunction, 
@@ -35,7 +40,20 @@ export interface OrbitApplicationOptions {
    * SecurityModule and ThrottlerModule.
    */
   security?: boolean | SecureHeaderOptions;
+  /**
+   * Minimal view engine used by handlers decorated with `@Render(template)`.
+   * Receives the template name, the value returned by the handler and the
+   * request. Return a string (sent as `text/html`) or a `Response`.
+   * When omitted, `@Render()` routes answer 501.
+   */
+  render?: RenderHook;
 }
+
+export type RenderHook = (
+  template: string,
+  data: any,
+  request: Request
+) => string | Response | Promise<string | Response>;
 
 export class OrbitApplication {
   private server: ReturnType<typeof Bun.serve> | null = null;
@@ -50,11 +68,15 @@ export class OrbitApplication {
   private isShuttingDown = false;
   private shutdownCallbacks: ((signal?: string) => Promise<void> | void)[] = [];
   public port: number = 0;
+  /** Global enhancer registry shared with every RequestHandler this app creates. */
+  private readonly globalEnhancers: GlobalEnhancerRegistry;
 
   constructor(
     private container: Container,
-    private options: OrbitApplicationOptions = {}
+    private options: OrbitApplicationOptions = {},
+    globalEnhancers?: GlobalEnhancerRegistry
   ) {
+    this.globalEnhancers = globalEnhancers ?? createGlobalEnhancerRegistry();
     this.logger = options.logger === false ? null : (options.logger === true ? console : (options.logger || console));
     
     if (options.cors) {
@@ -210,12 +232,14 @@ export class OrbitApplication {
   }
 
   private matchMiddlewarePath(pattern: string, pathname: string): boolean {
-    if (pattern === '*') return true;
-    if (pattern.endsWith('*')) {
-      const prefix = pattern.slice(0, -1);
+    if (pattern === '*' || pattern === '/*') return true;
+    // Tolerate patterns without a leading slash ('users', 'users/*').
+    const normalized = pattern.startsWith('/') ? pattern : '/' + pattern;
+    if (normalized.endsWith('*')) {
+      const prefix = normalized.slice(0, -1);
       return pathname.startsWith(prefix);
     }
-    return pathname === pattern || pathname.startsWith(pattern + '/');
+    return pathname === normalized || pathname.startsWith(normalized + '/');
   }
 
   enableCors(options?: CorsOptions): this {
@@ -231,7 +255,7 @@ export class OrbitApplication {
   async listen(port?: number): Promise<void> {
     const listenPort = port ?? this.options.port ?? 3000;
     const hostname = this.options.hostname || '0.0.0.0';
-    const requestHandler = new RequestHandler(this.container);
+    const requestHandler = new RequestHandler(this.container, this.globalEnhancers, { render: this.options.render });
 
     await this.callLifecycleHook('onModuleInit');
     await this.callLifecycleHook('onApplicationBootstrap');
@@ -286,6 +310,52 @@ export class OrbitApplication {
 
   getContainer(): Container {
     return this.container;
+  }
+
+  /**
+   * Register global enhancers imperatively (NestJS-compatible). Globals run
+   * before controller-level and method-level enhancers.
+   */
+  useGlobalGuards(...guards: any[]): this {
+    this.globalEnhancers.instances.guards.push(...guards.flat());
+    return this;
+  }
+
+  useGlobalPipes(...pipes: any[]): this {
+    this.globalEnhancers.instances.pipes.push(...pipes.flat());
+    return this;
+  }
+
+  useGlobalInterceptors(...interceptors: any[]): this {
+    this.globalEnhancers.instances.interceptors.push(...interceptors.flat());
+    return this;
+  }
+
+  useGlobalFilters(...filters: any[]): this {
+    this.globalEnhancers.instances.filters.push(...filters.flat());
+    return this;
+  }
+
+  /** Tokens of APP_* providers collected from the module tree (set by OrbitFactory). */
+  setAppEnhancerProviders(tokens: GlobalEnhancerTokens): this {
+    this.globalEnhancers.tokens.guards.push(...tokens.guards);
+    this.globalEnhancers.tokens.pipes.push(...tokens.pipes);
+    this.globalEnhancers.tokens.interceptors.push(...tokens.interceptors);
+    this.globalEnhancers.tokens.filters.push(...tokens.filters);
+    return this;
+  }
+
+  /** Snapshot of registered global enhancers (tokens + instances) — for tests/devtools. */
+  getGlobalEnhancers(): { tokens: GlobalEnhancerTokens; instances: { guards: any[]; pipes: any[]; interceptors: any[]; filters: any[] } } {
+    return {
+      tokens: { ...this.globalEnhancers.tokens },
+      instances: {
+        guards: [...this.globalEnhancers.instances.guards],
+        pipes: [...this.globalEnhancers.instances.pipes],
+        interceptors: [...this.globalEnhancers.instances.interceptors],
+        filters: [...this.globalEnhancers.instances.filters],
+      },
+    };
   }
 
   getServer() {
@@ -560,6 +630,9 @@ export class OrbitFactory {
     options: OrbitApplicationOptions = {}
   ): Promise<OrbitApplication> {
     const container = new Container();
+    // Register the container itself so providers/controllers can `@Inject(Container)`
+    // (and packages like orbit-cqrs can inspect `container.providersMap`).
+    container.register({ provide: Container, useValue: container });
     const scanner = new ModuleScanner();
     const compiler = new ModuleCompiler(container, scanner);
     
@@ -576,6 +649,7 @@ export class OrbitFactory {
     const routes = await routeExplorer.explore(allControllers);
     
     const app = new OrbitApplication(container, options);
+    app.setAppEnhancerProviders(compiler.getAppEnhancerProviders());
     app.setRoutes(routes);
     
     // compiled module tree — used by orbit-devtools for the module graph

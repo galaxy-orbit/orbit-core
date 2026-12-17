@@ -5,6 +5,7 @@ import type { ModuleMetadata, DynamicModule, ModuleImport } from '../interfaces/
 import { isForwardReference } from '../interfaces/module.interface';
 import { METADATA_KEYS } from '../metadata/constants';
 import { Container } from '../container/container';
+import { APP_GUARD, APP_PIPE, APP_INTERCEPTOR, APP_FILTER, isAppEnhancerToken } from '@galaxy-stack/orbit-common';
 import { 
   MiddlewareConsumerImpl, 
   hasConfigureMethod,
@@ -45,7 +46,9 @@ export class ModuleScanner {
       exports: this.resolveExports(metadata.exports || []),
     };
 
-    if (this.isDynamicModule(module) && module.global) {
+    // A module is global when its dynamic-module object sets `global: true` OR
+    // when it is decorated with `@Global()` / `@Module({ global: true })`.
+    if (metadata.global) {
       this.globalProviders.push(...compiled.providers);
     }
 
@@ -75,12 +78,16 @@ export class ModuleScanner {
   }
 
   private getModuleMetadata(module: Type | DynamicModule): ModuleMetadata {
+    const metatype = this.getModuleType(module);
+    const decoratorGlobal = Reflect.getMetadata(METADATA_KEYS.MODULE_GLOBAL, metatype) === true;
+
     if (this.isDynamicModule(module)) {
       return {
         imports: module.imports,
         controllers: module.controllers,
         providers: module.providers,
         exports: module.exports,
+        global: module.global ?? decoratorGlobal,
       };
     }
 
@@ -89,6 +96,7 @@ export class ModuleScanner {
       controllers: Reflect.getMetadata(METADATA_KEYS.MODULE_CONTROLLERS, module) || [],
       providers: Reflect.getMetadata(METADATA_KEYS.MODULE_PROVIDERS, module) || [],
       exports: Reflect.getMetadata(METADATA_KEYS.MODULE_EXPORTS, module) || [],
+      global: decoratorGlobal,
     };
   }
 
@@ -116,7 +124,65 @@ export class ModuleScanner {
   getAllModules(): CompiledModule[] {
     return Array.from(this.compiledModules.values());
   }
+
+  /**
+   * Collect every `APP_GUARD` / `APP_PIPE` / `APP_INTERCEPTOR` / `APP_FILTER`
+   * provider across the compiled module tree, in deterministic pre-order
+   * (root module first, then its imports depth-first).
+   *
+   * Any provider shape is supported: `useClass`, `useValue`, `useFactory` and
+   * `useExisting`. A single provider may also resolve to an array of enhancer
+   * instances (handled by the pipeline when it resolves each entry).
+   */
+  collectAppEnhancers(root: CompiledModule): AppEnhancerProviders {
+    const result: AppEnhancerProviders = { guards: [], pipes: [], interceptors: [], filters: [] };
+    const visited = new Set<Type>();
+
+    const visit = (module: CompiledModule) => {
+      if (visited.has(module.metatype)) return;
+      visited.add(module.metatype);
+
+      for (const provider of module.providers) {
+        const token = getProviderTokenOf(provider);
+        switch (token) {
+          case APP_GUARD: result.guards.push(provider); break;
+          case APP_PIPE: result.pipes.push(provider); break;
+          case APP_INTERCEPTOR: result.interceptors.push(provider); break;
+          case APP_FILTER: result.filters.push(provider); break;
+        }
+      }
+
+      for (const imported of module.imports) visit(imported);
+    };
+
+    visit(root);
+    return result;
+  }
 }
+
+export interface AppEnhancerProviders {
+  guards: Provider[];
+  pipes: Provider[];
+  interceptors: Provider[];
+  filters: Provider[];
+}
+
+export interface AppEnhancerTokens {
+  guards: InjectionToken[];
+  pipes: InjectionToken[];
+  interceptors: InjectionToken[];
+  filters: InjectionToken[];
+}
+
+function getProviderTokenOf(provider: Provider): InjectionToken | undefined {
+  if (typeof provider === 'function') return provider;
+  if (provider && typeof provider === 'object' && 'provide' in provider) {
+    return (provider as any).provide;
+  }
+  return undefined;
+}
+
+export { isAppEnhancerToken };
 
 export class ModuleCompiler {
   private compiledModuleTypes = new Set<Type>();
@@ -127,15 +193,72 @@ export class ModuleCompiler {
     private scanner: ModuleScanner
   ) {}
 
+  private rootCompiled: CompiledModule | null = null;
+
   async compile(rootModule: Type | DynamicModule): Promise<void> {
     const compiled = await this.scanner.scan(rootModule);
+    this.rootCompiled = compiled;
     
     const globalProviders = this.scanner.getGlobalProviders();
     this.container.registerMany(globalProviders);
-    
+
+    // Register APP_* providers under unique internal tokens so multiple
+    // modules can contribute global enhancers without colliding on APP_*.
+    const enhancerProviders = this.scanner.collectAppEnhancers(compiled);
+    this.appEnhancerTokens = this.registerAppEnhancers(enhancerProviders);
+
     await this.compileModuleRecursive(compiled);
     
     await this.configureMiddlewares();
+  }
+
+  private appEnhancerTokens: AppEnhancerTokens = { guards: [], pipes: [], interceptors: [], filters: [] };
+
+  /**
+   * Unique container tokens for global enhancer providers collected from
+   * APP_* module providers. Each APP_* provider gets its own internal token so
+   * several modules can register multiple global guards/pipes/interceptors/
+   * filters without colliding on the shared APP_* token.
+   */
+  getAppEnhancerProviders(): AppEnhancerTokens {
+    return this.appEnhancerTokens;
+  }
+
+  private registerAppEnhancers(enhancers: AppEnhancerProviders): AppEnhancerTokens {
+    const tokens: AppEnhancerTokens = { guards: [], pipes: [], interceptors: [], filters: [] };
+    const kinds: (keyof AppEnhancerProviders)[] = ['guards', 'pipes', 'interceptors', 'filters'];
+    const prefixes: Record<keyof AppEnhancerProviders, string> = {
+      guards: APP_GUARD,
+      pipes: APP_PIPE,
+      interceptors: APP_INTERCEPTOR,
+      filters: APP_FILTER,
+    };
+
+    for (const kind of kinds) {
+      for (const provider of enhancers[kind]) {
+        const uniqueToken = `${prefixes[kind]}#${tokens[kind].length}`;
+        let normalized: Provider;
+        if (typeof provider === 'function') {
+          normalized = { provide: uniqueToken, useClass: provider };
+        } else {
+          const p = provider as any;
+          if (p.useExisting !== undefined) {
+            // Re-point useExisting at the unique token wrapper so multiple
+            // aliases can share one underlying enhancer instance.
+            normalized = { provide: uniqueToken, useExisting: p.useExisting } as Provider;
+          } else {
+            normalized = { ...p, provide: uniqueToken } as Provider;
+          }
+        }
+        this.container.register(normalized);
+        // Keep the canonical APP_* token resolvable for the app-level API too.
+        if (!this.container.has(prefixes[kind])) {
+          this.container.register({ provide: prefixes[kind], useExisting: uniqueToken } as Provider);
+        }
+        tokens[kind].push(uniqueToken);
+      }
+    }
+    return tokens;
   }
 
   getMiddlewareConfigurations(): Map<Type, MiddlewareConfiguration[]> {
@@ -182,7 +305,10 @@ export class ModuleCompiler {
     }
 
     for (const provider of compiled.providers) {
-      if (!this.container.has(this.getProviderToken(provider))) {
+      const token = this.getProviderToken(provider);
+      // APP_* enhancer providers were registered under unique tokens above.
+      if (isAppEnhancerToken(token)) continue;
+      if (!this.container.has(token)) {
         this.container.register(provider);
       }
     }

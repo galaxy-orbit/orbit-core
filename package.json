@@ -1,7 +1,8 @@
 {
   "name": "@galaxy-stack/orbit-core",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "description": "Core framework for Orbit - DI Container, Module System, Router",
+  "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -19,7 +20,7 @@
     }
   },
   "scripts": {
-    "build": "bun build ./src/index.ts --outdir ./dist --target bun --packages external",
+    "build": "rm -rf ./dist && bun build ./src/index.ts ./src/container/index.ts ./src/metadata/index.ts --outdir ./dist --root ./src --target bun --packages external",
     "dev": "bun --watch src/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
@@ -28,28 +29,33 @@
   },
   "dependencies": {
     "reflect-metadata": "^0.2.0",
-    "@galaxy-stack/orbit-common": "^0.1.13"
+    "@galaxy-stack/orbit-common": "^0.2.0"
   },
   "devDependencies": {
     "@types/bun": "latest",
     "typescript": "^5.0.0",
     "reflect-metadata": "^0.2.2",
-    "@changesets/cli": "^2.27.0"
+    "@changesets/cli": "^2.27.0",
+    "@types/node": "^22.0.0"
   },
   "peerDependencies": {
     "typescript": "^5.0.0"
   },
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/galaxy-orbit/orbit-core.git"
   },
-  "homepage": "https://github.com/galaxy-orbit/orbit-cli#readme",
+  "homepage": "https://galaxy-orbit-framework.vercel.app",
   "bugs": {
-    "url": "https://github.com/galaxy-orbit/orbit-cli/issues"
+    "url": "https://github.com/galaxy-orbit/orbit-core/issues"
   }
 }

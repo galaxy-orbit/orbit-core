@@ -1,29 +1,32 @@
 import 'reflect-metadata';
+import { VERSION_METADATA, VERSION_NEUTRAL, Version, type VersionValue } from '@galaxy-stack/orbit-common';
 
-export type VersioningType = 'uri' | 'header' | 'media' | 'custom';
+export { VERSION_METADATA, VERSION_NEUTRAL, Version };
+export type { VersionValue };
 
-export interface VersioningOptions {
+/**
+ * Versioning strategies supported by Orbit. Exposed as a runtime object so both
+ * `VersioningType.URI` and the string literal `'uri'` are accepted.
+ */
+export const VersioningType = {
+  URI: 'uri',
+  HEADER: 'header',
+  MEDIA_TYPE: 'media',
+  CUSTOM: 'custom',
+} as const;
+
+export type VersioningType = (typeof VersioningType)[keyof typeof VersioningType];
+
+export type VersioningOptions = {
   type: VersioningType;
   defaultVersion?: string | string[];
   header?: string;
   key?: string;
   prefix?: string | false;
   extractor?: (request: Request) => string | string[];
-}
+};
 
-export const VERSION_METADATA = 'versioning:version';
-export const VERSION_NEUTRAL = Symbol('VERSION_NEUTRAL');
-
-export function Version(version: string | string[] | typeof VERSION_NEUTRAL): MethodDecorator & ClassDecorator {
-  return (target: any, propertyKey?: string | symbol, descriptor?: PropertyDescriptor) => {
-    if (descriptor?.value) {
-      Reflect.defineMetadata(VERSION_METADATA, version, descriptor.value);
-    } else {
-      Reflect.defineMetadata(VERSION_METADATA, version, target);
-    }
-    return descriptor as any;
-  };
-}
+const VERSION_SEGMENT = /^\d+(\.\d+)*$/;
 
 export class VersioningManager {
   private options: VersioningOptions | null = null;
@@ -60,24 +63,59 @@ export class VersioningManager {
     }
   }
 
+  private uriPrefix(): string | false {
+    const rawPrefix = this.options?.prefix;
+    return rawPrefix === false ? false : (rawPrefix || 'v');
+  }
+
+  private matchVersionSegment(part: string): string | null {
+    const prefix = this.uriPrefix();
+    if (prefix === false) {
+      return VERSION_SEGMENT.test(part) ? part : null;
+    }
+    if (!part.startsWith(prefix)) return null;
+    const version = part.slice(prefix.length);
+    return VERSION_SEGMENT.test(version) ? version : null;
+  }
+
   private extractFromUri(request: Request): string | null {
     const url = new URL(request.url);
     const pathParts = url.pathname.split('/').filter(Boolean);
-    
-    const rawPrefix = this.options?.prefix;
-    const prefix = rawPrefix === false ? false : (rawPrefix || 'v');
-    
+
     for (const part of pathParts) {
-      if (prefix === false) {
-        if (/^\d+(\.\d+)*$/.test(part)) {
-          return part;
-        }
-      } else if (part.startsWith(prefix)) {
-        return part.slice(prefix.length);
+      const version = this.matchVersionSegment(part);
+      if (version !== null) return version;
+    }
+
+    return null;
+  }
+
+  /**
+   * Remove the version segment from a URI pathname (URI versioning only).
+   * Returns the path without the version prefix so it can be matched against
+   * controller routes, plus the extracted version.
+   */
+  stripVersionFromUri(request: Request): { path: string; version: string | null } {
+    const url = new URL(request.url);
+    return this.stripVersionFromPath(url.pathname);
+  }
+
+  stripVersionFromPath(pathname: string): { path: string; version: string | null } {
+    if (!this.options || this.options.type !== 'uri') {
+      return { path: pathname, version: null };
+    }
+
+    const parts = pathname.split('/').filter(Boolean);
+    for (let i = 0; i < parts.length; i++) {
+      const version = this.matchVersionSegment(parts[i]);
+      if (version !== null) {
+        const remaining = [...parts.slice(0, i), ...parts.slice(i + 1)];
+        const path = '/' + remaining.join('/');
+        return { path: path === '/' ? '/' : path, version };
       }
     }
-    
-    return null;
+
+    return { path: pathname, version: null };
   }
 
   private extractFromHeader(request: Request): string | null {
@@ -88,8 +126,12 @@ export class VersioningManager {
   private extractFromMediaType(request: Request): string | null {
     const accept = request.headers.get('Accept') || '';
     const key = this.options?.key || 'version';
-    
-    const match = accept.match(new RegExp(`${key}=(\\d+(?:\\.\\d+)*)`));
+    const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+    // Accept both media-type parameters (`version=2`, `v=1`) and the legacy
+    // compact form (`version2`) that older clients used.
+    const match = accept.match(new RegExp(`${escapedKey}\\s*=\\s*(\\d+(?:\\.\\d+)*)`))
+      || accept.match(new RegExp(`${escapedKey}(\\d+(?:\\.\\d+)*)`));
     return match ? match[1] : null;
   }
 
@@ -131,7 +173,7 @@ export class VersioningManager {
     if (basePath.startsWith('/')) {
       return `/${versionPath}${basePath}`;
     }
-    
+
     return `/${versionPath}/${basePath}`;
   }
 }

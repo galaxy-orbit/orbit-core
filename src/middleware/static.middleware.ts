@@ -131,7 +131,13 @@ export class StaticMiddleware implements OrbitMiddleware {
     }
 
     const url = new URL(request.url);
-    let pathname = decodeURIComponent(url.pathname);
+    // Malformed percent-encoding must fall through to the route handler, not throw.
+    let pathname: string;
+    try {
+      pathname = decodeURIComponent(url.pathname);
+    } catch {
+      return next();
+    }
 
     if (this.options.prefix && !pathname.startsWith(this.options.prefix)) {
       return next();
