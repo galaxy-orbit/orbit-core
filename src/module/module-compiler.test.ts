@@ -318,3 +318,97 @@ describe('ModuleCompiler — registration, middleware configure, APP_* tokens', 
     expect(await container.resolve(DeepSvc)).toBeInstanceOf(DeepSvc);
   });
 });
+
+describe('ModuleCompiler — multiple dynamic modules sharing a class', () => {
+  test('registers providers from every dynamic module instance sharing a metatype', async () => {
+    @Injectable()
+    class RootSvc {}
+    @Injectable()
+    class FeatureSvc {}
+
+    class DatabaseLikeModule {
+      static forRoot(): DynamicModule {
+        return {
+          module: DatabaseLikeModule,
+          global: true,
+          providers: [{ provide: 'DB_ROOT', useFactory: () => new RootSvc() }],
+          exports: ['DB_ROOT'],
+        };
+      }
+      static forFeature(): DynamicModule {
+        return {
+          module: DatabaseLikeModule,
+          providers: [{ provide: 'DB_FEATURE', useFactory: () => new FeatureSvc() }],
+          exports: ['DB_FEATURE'],
+        };
+      }
+    }
+
+    @Module({ imports: [DatabaseLikeModule.forRoot(), DatabaseLikeModule.forFeature()] })
+    class AppModule {}
+
+    const container = new Container();
+    const compiler = new ModuleCompiler(container, new ModuleScanner());
+    await compiler.compile(AppModule);
+
+    expect(container.has(DatabaseLikeModule)).toBe(true);
+    expect(container.has('DB_ROOT')).toBe(true);
+    expect(container.has('DB_FEATURE')).toBe(true);
+    expect(await container.resolve('DB_ROOT')).toBeInstanceOf(RootSvc);
+    expect(await container.resolve('DB_FEATURE')).toBeInstanceOf(FeatureSvc);
+  });
+
+  test('configure() runs once per module class across dynamic instances', async () => {
+    let configureCalls = 0;
+    const mw = async (_req: Request, next: () => Promise<Response>) => next();
+    class MultiModule {
+      static forRoot(): DynamicModule {
+        return { module: MultiModule, providers: [{ provide: 'M1', useValue: 1 }], exports: ['M1'] };
+      }
+      static forFeature(): DynamicModule {
+        return { module: MultiModule, providers: [{ provide: 'M2', useValue: 2 }], exports: ['M2'] };
+      }
+      configure(consumer: any) {
+        configureCalls += 1;
+        consumer.apply(mw).forRoutes('/multi');
+      }
+    }
+    @Module({ imports: [MultiModule.forRoot(), MultiModule.forFeature()] })
+    class AppModule {}
+
+    const container = new Container();
+    const compiler = new ModuleCompiler(container, new ModuleScanner());
+    await compiler.compile(AppModule);
+    expect(configureCalls).toBe(1);
+    expect(compiler.getMiddlewareConfigurations().get(MultiModule)).toHaveLength(1);
+  });
+
+  test('collectAppEnhancers counts each dynamic instance, dedupes shared instances', async () => {
+    @Injectable()
+    class SharedGuard { canActivate() { return true; } }
+    class EnhModule {
+      static forRoot(): DynamicModule {
+        return { module: EnhModule, providers: [{ provide: APP_GUARD, useClass: SharedGuard }] };
+      }
+    }
+    const dyn = EnhModule.forRoot();
+
+    // Two distinct dynamic modules each contribute one enhancer.
+    @Module({ imports: [EnhModule.forRoot(), EnhModule.forRoot()] })
+    class TwiceModule {}
+    const scanner = new ModuleScanner();
+    const compiled = await scanner.scan(TwiceModule);
+    expect(scanner.collectAppEnhancers(compiled).guards).toHaveLength(2);
+
+    // Same dynamic object imported in a diamond is still visited once.
+    @Module({ imports: [dyn] })
+    class Left {}
+    @Module({ imports: [dyn] })
+    class Right {}
+    @Module({ imports: [Left, Right] })
+    class Diamond {}
+    const scanner2 = new ModuleScanner();
+    const diamond = await scanner2.scan(Diamond);
+    expect(scanner2.collectAppEnhancers(diamond).guards).toHaveLength(1);
+  });
+});

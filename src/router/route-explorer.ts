@@ -19,7 +19,9 @@ import {
   getRedirect,
   getRender,
   REQUEST,
+  VERSION_METADATA,
   type ParamMetadata as DecoratorParamMetadata,
+  type VersionValue,
 } from '@galaxy-stack/orbit-common';
 import type { RenderHook } from '../application/orbit-factory';
 
@@ -29,6 +31,13 @@ export interface RouteDefinition {
   controller: Type;
   methodName: string;
   handler: Function;
+  /**
+   * Explicit API version declared by the handler (`@Version` on the method
+   * takes priority) or the controller (`@Controller({ version })` / class-level
+   * `@Version`). `undefined` means "no explicit version"; the app default
+   * version (when versioning is enabled) applies at routing time.
+   */
+  version?: VersionValue;
 }
 
 /**
@@ -91,16 +100,42 @@ export class RouteExplorer {
 
       if (routePath !== undefined && routeMethod) {
         const fullPath = this.joinPaths(controllerPath, routePath);
+        const handler = prototype[methodName];
 
-        this.routes.push({
+        const route: RouteDefinition = {
           path: fullPath,
           method: routeMethod,
           controller,
           methodName,
-          handler: prototype[methodName],
-        });
+          handler,
+        };
+
+        const version = this.resolveRouteVersion(controller, prototype, methodName, handler);
+        if (version !== undefined) {
+          route.version = version;
+        }
+
+        this.routes.push(route);
       }
     }
+  }
+
+  /**
+   * Explicit version resolution: method-level `@Version` (stored on the handler
+   * function, or keyed on prototype+method) overrides the controller version
+   * (`@Controller({ version })` or class-level `@Version`).
+   */
+  private resolveRouteVersion(
+    controller: Type,
+    prototype: any,
+    methodName: string,
+    handler: Function
+  ): VersionValue | undefined {
+    const methodVersion =
+      Reflect.getMetadata(VERSION_METADATA, handler) ??
+      Reflect.getMetadata(VERSION_METADATA, prototype, methodName);
+    if (methodVersion !== undefined) return methodVersion as VersionValue;
+    return Reflect.getMetadata(VERSION_METADATA, controller) as VersionValue | undefined;
   }
 
   private joinPaths(...paths: string[]): string {

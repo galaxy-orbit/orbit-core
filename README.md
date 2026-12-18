@@ -34,7 +34,8 @@ class UserService {
 ### 2. Module System
 - Tổ chức code theo modules
 - Hỗ trợ `imports`, `controllers`, `providers`, `exports`
-- Dynamic modules với `forRoot()` và `forRootAsync()`
+- Dynamic modules với `forRoot()` và `forRootAsync()`: nhiều dynamic module cùng một class (`forRoot()` + `forFeature()`) compile độc lập; static module dedupe theo class, cùng một object `DynamicModule` chỉ compile một lần; `getAllModules()` liệt kê mọi instance đã compile
+- **Ranh giới module (tùy chọn)**: `OrbitFactory.create(AppModule, { strictModuleBoundaries: true })` kiểm tra lúc compile rằng provider/controller chỉ inject token khai báo cục bộ, được export bởi imports (kể cả re-export gián tiếp), do module toàn cục cung cấp, token framework (`Container`, `REQUEST`, `APP_*`), hoặc `@Optional()`; mọi vi phạm gom vào `ModuleBoundaryError`. Mặc định `false`: một container dùng chung (một instance mỗi token)
 
 ```typescript
 import { Module } from '@galaxy-stack/orbit-core';
@@ -88,12 +89,15 @@ class UserController {
 - `OnApplicationShutdown`: Khi app shutdown
 
 ### 7. API Versioning
-- URI versioning: `/v1/users`, `/v2/users`
-- Header versioning: `X-API-Version: 1`
-- Media type versioning
+- Bật bằng `app.enableVersioning(options?)` (chainable; không tham số = URI với prefix `v`); router tự đăng ký và khớp route theo phiên bản
+- Chiến lược: URI (`/v1/users`), Header (`X-API-Version: 1`), Media type (`Accept: application/json; version=2`), Custom (`extractor(request)`)
+- `@Controller({ path, version })` hoặc `@Version()` cấp class; `@Version()` cấp method ghi đè; `@Version(['2','3'])` đăng ký nhiều phiên bản
+- `defaultVersion` áp cho route không khai báo (URI: nâng lên `/v1/...`, path trần 404); `prefix: false` cho đoạn số trần (`/1/users`); `VERSION_NEUTRAL` giữ route không version
+- Yêu cầu không gửi phiên bản không fallback về `defaultVersion`; phiên bản không khớp → 404
+- Chưa hỗ trợ: `setGlobalPrefix()` và lọc route theo Host
 
 ```typescript
-import { Version, VERSION_NEUTRAL } from '@galaxy-stack/orbit-core';
+import { OrbitFactory, Controller, Get, Version, VERSION_NEUTRAL } from '@galaxy-stack/orbit-core';
 
 @Controller('users')
 @Version('1')
@@ -102,6 +106,17 @@ class UserControllerV1 {}
 @Controller('users')
 @Version(['2', '3'])
 class UserControllerV2 {}
+
+@Controller('health')
+@Version(VERSION_NEUTRAL)
+class HealthController {
+  @Get()
+  check() { return { status: 'ok' }; }
+}
+
+const app = await OrbitFactory.create(AppModule);
+app.enableVersioning(); // URI versioning: /v1/..., /v2/..., /v3/..., /health
+await app.listen(3000);
 ```
 
 ## Cách sử dụng

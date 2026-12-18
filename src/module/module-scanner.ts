@@ -11,6 +11,7 @@ import {
   hasConfigureMethod,
   type MiddlewareConfiguration 
 } from '../middleware/middleware-consumer';
+import { validateModuleBoundaries, ModuleBoundaryError, type ModuleBoundaryViolation } from './module-boundaries';
 
 export interface CompiledModule {
   metatype: Type;
@@ -21,7 +22,19 @@ export interface CompiledModule {
 }
 
 export class ModuleScanner {
-  private compiledModules = new Map<Type, CompiledModule>();
+  /**
+   * Static module classes are cached by metatype, so diamond imports share one
+   * module instance. Dynamic modules are cached by object identity instead:
+   * two dynamic modules built from the same class (e.g.
+   * `DatabaseModule.forRoot()` and `DatabaseModule.forFeature()`) are
+   * distinct module instances with different providers and must each compile.
+   */
+  private compiledStaticModules = new Map<Type, CompiledModule>();
+  private compiledDynamicModules = new Map<DynamicModule, CompiledModule>();
+  /** Every compiled module instance in scan order (static and dynamic). */
+  private orderedModules: CompiledModule[] = [];
+  /** Compiled module instances that are global (`@Global()` / `global: true`). */
+  private globalModules = new Set<CompiledModule>();
   private globalProviders: Provider[] = [];
 
   async scan(rootModule: Type | DynamicModule): Promise<CompiledModule> {
@@ -30,9 +43,14 @@ export class ModuleScanner {
 
   private async scanModule(module: Type | DynamicModule): Promise<CompiledModule> {
     const metatype = this.getModuleType(module);
-    
-    if (this.compiledModules.has(metatype)) {
-      return this.compiledModules.get(metatype)!;
+    const dynamic = this.isDynamicModule(module);
+
+    if (dynamic) {
+      const cached = this.compiledDynamicModules.get(module as DynamicModule);
+      if (cached) return cached;
+    } else {
+      const cached = this.compiledStaticModules.get(metatype);
+      if (cached) return cached;
     }
 
     const metadata = this.getModuleMetadata(module);
@@ -49,10 +67,16 @@ export class ModuleScanner {
     // A module is global when its dynamic-module object sets `global: true` OR
     // when it is decorated with `@Global()` / `@Module({ global: true })`.
     if (metadata.global) {
+      this.globalModules.add(compiled);
       this.globalProviders.push(...compiled.providers);
     }
 
-    this.compiledModules.set(metatype, compiled);
+    if (dynamic) {
+      this.compiledDynamicModules.set(module as DynamicModule, compiled);
+    } else {
+      this.compiledStaticModules.set(metatype, compiled);
+    }
+    this.orderedModules.push(compiled);
     return compiled;
   }
 
@@ -121,8 +145,13 @@ export class ModuleScanner {
     return this.globalProviders;
   }
 
+  /** Compiled module instances marked global (used by strict boundary checks). */
+  getGlobalModules(): Set<CompiledModule> {
+    return this.globalModules;
+  }
+
   getAllModules(): CompiledModule[] {
-    return Array.from(this.compiledModules.values());
+    return [...this.orderedModules];
   }
 
   /**
@@ -136,11 +165,14 @@ export class ModuleScanner {
    */
   collectAppEnhancers(root: CompiledModule): AppEnhancerProviders {
     const result: AppEnhancerProviders = { guards: [], pipes: [], interceptors: [], filters: [] };
-    const visited = new Set<Type>();
+    // Visit compiled module *instances*, not metatypes: diamond imports share a
+    // single compiled instance (so are visited once), while distinct dynamic
+    // modules built from one class may each contribute enhancers.
+    const visited = new Set<CompiledModule>();
 
     const visit = (module: CompiledModule) => {
-      if (visited.has(module.metatype)) return;
-      visited.add(module.metatype);
+      if (visited.has(module)) return;
+      visited.add(module);
 
       for (const provider of module.providers) {
         const token = getProviderTokenOf(provider);
@@ -184,20 +216,40 @@ function getProviderTokenOf(provider: Provider): InjectionToken | undefined {
 
 export { isAppEnhancerToken };
 
+export interface ModuleCompilerOptions {
+  /**
+   * Validate module encapsulation at compile time: a provider/controller may
+   * only inject tokens declared in its own module, exported by its imports, or
+   * provided by a global module. Default: false (flat container).
+   */
+  strictModuleBoundaries?: boolean;
+}
+
 export class ModuleCompiler {
-  private compiledModuleTypes = new Set<Type>();
+  private compiledModuleInstances = new Set<CompiledModule>();
+  private configuredModuleTypes = new Set<Type>();
   private middlewareConfigurations = new Map<Type, MiddlewareConfiguration[]>();
+  private readonly options: ModuleCompilerOptions;
 
   constructor(
     private container: Container,
-    private scanner: ModuleScanner
-  ) {}
+    private scanner: ModuleScanner,
+    options: ModuleCompilerOptions = {}
+  ) {
+    this.options = options;
+  }
 
   private rootCompiled: CompiledModule | null = null;
 
   async compile(rootModule: Type | DynamicModule): Promise<void> {
     const compiled = await this.scanner.scan(rootModule);
     this.rootCompiled = compiled;
+
+    if (this.options.strictModuleBoundaries) {
+      // Validate the whole compiled tree before registering anything, so a
+      // boundary violation fails fast with every offender listed.
+      validateModuleBoundaries(compiled, this.scanner.getAllModules(), this.scanner.getGlobalModules());
+    }
     
     const globalProviders = this.scanner.getGlobalProviders();
     this.container.registerMany(globalProviders);
@@ -266,7 +318,12 @@ export class ModuleCompiler {
   }
 
   private async configureMiddlewares(): Promise<void> {
-    for (const moduleType of this.compiledModuleTypes) {
+    for (const compiled of this.compiledModuleInstances) {
+      const moduleType = compiled.metatype;
+      // A module class has a single container instance; run configure() once
+      // per class even when several dynamic module instances share it.
+      if (this.configuredModuleTypes.has(moduleType)) continue;
+      this.configuredModuleTypes.add(moduleType);
       try {
         const moduleInstance = await this.container.resolve(moduleType);
         
@@ -284,10 +341,10 @@ export class ModuleCompiler {
   }
 
   private async compileModuleRecursive(compiled: CompiledModule): Promise<void> {
-    if (this.compiledModuleTypes.has(compiled.metatype)) {
+    if (this.compiledModuleInstances.has(compiled)) {
       return;
     }
-    this.compiledModuleTypes.add(compiled.metatype);
+    this.compiledModuleInstances.add(compiled);
 
     if (!this.container.has(compiled.metatype)) {
       this.container.register(compiled.metatype);

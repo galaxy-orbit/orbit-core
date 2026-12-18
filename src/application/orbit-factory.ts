@@ -6,6 +6,16 @@ import { Container } from '../container/container';
 import { ModuleScanner, ModuleCompiler } from '../module/module-scanner';
 import { RouteExplorer, RequestHandler, type RouteDefinition } from '../router/route-explorer';
 import {
+  VersioningManager,
+  VersioningType,
+  expandVersionedRoutePaths,
+  resolveEffectiveVersion,
+  type RequestVersion,
+  type ResolvedVersioningOptions,
+  type VersioningOptions,
+  type VersionValue,
+} from '../versioning/versioning';
+import {
   createGlobalEnhancerRegistry,
   type GlobalEnhancerRegistry,
   type GlobalEnhancerTokens,
@@ -47,6 +57,12 @@ export interface OrbitApplicationOptions {
    * When omitted, `@Render()` routes answer 501.
    */
   render?: RenderHook;
+  /**
+   * Fail fast at bootstrap when a module depends on a provider that is neither
+   * declared locally, exported by its imports, nor provided by a global module.
+   * Default: false (flat container).
+   */
+  strictModuleBoundaries?: boolean;
 }
 
 export type RenderHook = (
@@ -55,13 +71,34 @@ export type RenderHook = (
   request: Request
 ) => string | Response | Promise<string | Response>;
 
+/** A route plus the concrete path/version it is registered under. */
+interface IndexedRoute {
+  route: RouteDefinition;
+  /** Effective version (explicit metadata or app default); undefined = unversioned. */
+  version: VersionValue | undefined;
+  /** Concrete path: expanded with the version segment for URI versioning. */
+  path: string;
+}
+
+interface CompiledRoute extends IndexedRoute {
+  segments: string[];
+  hasWildcard: boolean;
+}
+
 export class OrbitApplication {
   private server: ReturnType<typeof Bun.serve> | null = null;
   private routes: RouteDefinition[] = [];
-  /** Static (no :params, no *) routes indexed as pathname → method → route. */
-  private staticRouteIndex = new Map<string, Map<string, RouteDefinition>>();
-  /** All routes with pre-split pattern segments for the fallback matcher. */
-  private compiledRoutes: { route: RouteDefinition; segments: string[]; hasWildcard: boolean }[] = [];
+  /**
+   * Static (no :params, no *) routes indexed as pathname → method → ordered
+   * candidates. Multiple candidates occur when several versioned handlers share
+   * the same method/path; the first candidate whose version matches wins.
+   */
+  private staticRouteIndex = new Map<string, Map<string, IndexedRoute[]>>();
+  /** All routes (base and version-expanded) with pre-split segments for fallback matching. */
+  private compiledRoutes: CompiledRoute[] = [];
+  /** App-owned API versioning state; null until enableVersioning() is called. */
+  private versioningManager: VersioningManager | null = null;
+  private versioningOptions: ResolvedVersioningOptions | null = null;
   private logger: Console | null = null;
   private middlewares: MiddlewareFunction[] = [];
   private moduleMiddlewareConfigs: Map<Type, MiddlewareConfiguration[]> = new Map();
@@ -103,24 +140,77 @@ export class OrbitApplication {
     this.buildRouteIndex(routes);
   }
 
+  /**
+   * Enable NestJS-compatible API versioning for HTTP routes. Chainable, so it
+   * can be called right after `OrbitFactory.create()`:
+   *
+   * ```ts
+   * const app = await OrbitFactory.create(AppModule);
+   * app.enableVersioning({ type: VersioningType.HEADER, header: 'X-API-Version' });
+   * await app.listen(3000);
+   * ```
+   *
+   * Calling it with no arguments enables URI versioning with the default `v`
+   * prefix (NestJS default). Route versions come from `@Version()` on a handler
+   * or controller, or from `@Controller({ version })`; routes without explicit
+   * metadata inherit `defaultVersion`. Rebuilds the route index if routes are
+   * already registered.
+   */
+  enableVersioning(options: VersioningOptions = { type: VersioningType.URI }): this {
+    const manager = new VersioningManager();
+    manager.configure(options);
+    this.versioningManager = manager;
+    this.versioningOptions = manager.getOptions();
+    this.buildRouteIndex(this.routes);
+    return this;
+  }
+
+  /** Active versioning manager, or null when versioning has not been enabled. */
+  getVersioningManager(): VersioningManager | null {
+    return this.versioningManager;
+  }
+
+  /** Resolved versioning options (defaults applied), or null when disabled. */
+  getVersioningOptions(): ResolvedVersioningOptions | null {
+    return this.versioningOptions;
+  }
+
   /** Precompute route lookup structures once at startup, not per request. */
   private buildRouteIndex(routes: RouteDefinition[]): void {
     this.staticRouteIndex.clear();
     this.compiledRoutes = [];
+    const options = this.versioningOptions;
+
     for (const route of routes) {
-      const hasParams = route.path.includes(':') || route.path.includes('*');
-      this.compiledRoutes.push({
-        route,
-        segments: route.path.split('/').filter(Boolean),
-        hasWildcard: route.path.endsWith('*'),
-      });
-      if (!hasParams && route.method !== 'ALL') {
-        let byMethod = this.staticRouteIndex.get(route.path);
-        if (!byMethod) {
-          byMethod = new Map();
-          this.staticRouteIndex.set(route.path, byMethod);
+      // Explicit metadata wins over the app default; VERSION_NEUTRAL is never
+      // replaced by defaultVersion. Without versioning, versions are ignored.
+      const version = options ? resolveEffectiveVersion(route.version, options) : undefined;
+      const registeredPaths = options
+        ? expandVersionedRoutePaths(route.path, version, options)
+        : [route.path];
+
+      for (const path of registeredPaths) {
+        const entry: IndexedRoute = { route, version, path };
+        const hasParams = path.includes(':') || path.includes('*');
+        this.compiledRoutes.push({
+          ...entry,
+          segments: path.split('/').filter(Boolean),
+          hasWildcard: path.endsWith('*'),
+        });
+
+        if (!hasParams && route.method !== 'ALL') {
+          let byMethod = this.staticRouteIndex.get(path);
+          if (!byMethod) {
+            byMethod = new Map();
+            this.staticRouteIndex.set(path, byMethod);
+          }
+          const candidates = byMethod.get(route.method);
+          if (candidates) {
+            candidates.push(entry);
+          } else {
+            byMethod.set(route.method, [entry]);
+          }
         }
-        byMethod.set(route.method, route);
       }
     }
   }
@@ -161,20 +251,61 @@ export class OrbitApplication {
     }
   }
 
+  /**
+   * Pathnames middleware patterns are matched against. Under URI versioning
+   * the version segment is stripped so `forRoutes(SomeController)` (whose
+   * resolved prefix has no version) still matches `/v1/...`; the raw pathname
+   * is kept as well so explicitly versioned patterns keep working.
+   *
+   * The stripped candidate is only considered when the raw pathname resolves
+   * to a registered route (or pattern), so middleware attached to a controller
+   * does not fire for paths that merely share its prefix under an unregistered
+   * version (e.g. `/v2/middleware` when only `/v1/middleware` exists).
+   */
+  private getMiddlewarePathnames(pathname: string): string[] {
+    if (
+      !this.versioningOptions ||
+      this.versioningOptions.type !== VersioningType.URI ||
+      !this.versioningManager
+    ) {
+      return [pathname];
+    }
+    const { path: stripped, version } = this.versioningManager.stripLeadingVersionFromPath(pathname);
+    if (version !== null && stripped !== pathname && this.isRegisteredRoutePath(pathname)) {
+      return [pathname, stripped];
+    }
+    return [pathname];
+  }
+
+  /** Whether a concrete pathname matches any registered route pattern. */
+  private isRegisteredRoutePath(pathname: string): boolean {
+    const byMethod = this.staticRouteIndex.get(pathname);
+    if (byMethod && byMethod.size > 0) return true;
+
+    const segments = pathname.split('/').filter(Boolean);
+    for (const compiled of this.compiledRoutes) {
+      if (this.matchSegments(compiled.segments, segments, compiled.hasWildcard) !== null) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private matchRouteInfo(
     pathname: string,
     method: string,
     forRoutes: RouteInfo[],
     excludeRoutes: RouteInfo[]
   ): boolean {
+    const pathnames = this.getMiddlewarePathnames(pathname);
     for (const exclude of excludeRoutes) {
-      if (this.matchSingleRouteInfo(pathname, method, exclude)) {
+      if (pathnames.some(candidate => this.matchSingleRouteInfo(candidate, method, exclude))) {
         return false;
       }
     }
 
     for (const route of forRoutes) {
-      if (this.matchSingleRouteInfo(pathname, method, route)) {
+      if (pathnames.some(candidate => this.matchSingleRouteInfo(candidate, method, route))) {
         return true;
       }
     }
@@ -199,29 +330,25 @@ export class OrbitApplication {
     if (options?.forRoutes || options?.exclude) {
       const wrappedFn: MiddlewareFunction = async (request, next) => {
         const url = new URL(request.url);
-        const pathname = url.pathname;
-        
+        const pathnames = this.getMiddlewarePathnames(url.pathname);
+
         if (options.exclude) {
           for (const pattern of options.exclude) {
-            if (this.matchMiddlewarePath(pattern, pathname)) {
+            if (pathnames.some(pathname => this.matchMiddlewarePath(pattern, pathname))) {
               return next();
             }
           }
         }
-        
+
         if (options.forRoutes) {
-          let matched = false;
-          for (const pattern of options.forRoutes) {
-            if (this.matchMiddlewarePath(pattern, pathname)) {
-              matched = true;
-              break;
-            }
-          }
+          const matched = options.forRoutes.some(pattern =>
+            pathnames.some(pathname => this.matchMiddlewarePath(pattern, pathname))
+          );
           if (!matched) {
             return next();
           }
         }
-        
+
         return middlewareFn(request, next);
       };
       this.middlewares.push(wrappedFn);
@@ -474,36 +601,61 @@ export class OrbitApplication {
     return applySecureHeaderRecord(response, this.secureHeadersRecord);
   }
 
+  private getPathname(url: string): string {
+    const start = url.indexOf('/', 8); // first slash after "scheme://"
+    if (start === -1) return '/';
+    const qi = url.indexOf('?', start);
+    return qi === -1 ? url.slice(start) : url.slice(start, qi);
+  }
+
+  /**
+   * Whether a route version applies to the request. URI versions are already
+   * encoded in the registered path, so no extra filter is applied (matching
+   * Nest's adapter behavior); header/media/custom versioning filters each
+   * candidate using the request's extracted version.
+   */
+  private matchesRouteVersion(
+    requestVersion: RequestVersion,
+    routeVersion: VersionValue | undefined,
+    options: ResolvedVersioningOptions | null
+  ): boolean {
+    if (!options) return true;
+    if (options.type === VersioningType.URI) return true;
+    return this.versioningManager!.matchesRequestVersion(requestVersion, routeVersion);
+  }
+
   private async routeRequest(request: Request, handler: RequestHandler): Promise<Response> {
     const method = request.method;
-    const url = request.url;
-    const start = url.indexOf('/', 8); // first slash after "scheme://"
-    let pathname: string;
-    if (start === -1) {
-      pathname = '/';
-    } else {
-      const qi = url.indexOf('?', start);
-      pathname = qi === -1 ? url.slice(start) : url.slice(start, qi);
-    }
+    const pathname = this.getPathname(request.url);
+    const versioning = this.versioningOptions;
+    const requestVersion: RequestVersion =
+      versioning && versioning.type !== VersioningType.URI
+        ? this.versioningManager!.extractRequestVersion(request)
+        : null;
 
-    // Fast path: static route — two map lookups, zero allocations.
+    // Fast path: static route — map lookups in registration order, zero allocations.
     const byMethod = this.staticRouteIndex.get(pathname);
     if (byMethod) {
-      const route = byMethod.get(method);
-      if (route) {
-        try {
-          return await handler.handle(route, request, OrbitApplication.EMPTY_PARAMS);
-        } catch (error) {
-          return this.handleError(error);
+      const candidates = byMethod.get(method);
+      if (candidates) {
+        for (const candidate of candidates) {
+          if (!this.matchesRouteVersion(requestVersion, candidate.version, versioning)) continue;
+          try {
+            return await handler.handle(candidate.route, request, OrbitApplication.EMPTY_PARAMS);
+          } catch (error) {
+            return this.handleError(error);
+          }
         }
       }
     }
 
     // Fallback: param/wildcard routes, ALL routes, and edge cases such as
-    // trailing slashes — preserves the original matching semantics.
+    // trailing slashes — preserves registration order; the first candidate
+    // whose path and version match handles the request.
     const pathSegments = pathname.split('/').filter(Boolean);
     for (const compiled of this.compiledRoutes) {
       if (compiled.route.method !== method && compiled.route.method !== 'ALL') continue;
+      if (!this.matchesRouteVersion(requestVersion, compiled.version, versioning)) continue;
 
       const params = this.matchSegments(compiled.segments, pathSegments, compiled.hasWildcard);
       if (params !== null) {
@@ -634,7 +786,9 @@ export class OrbitFactory {
     // (and packages like orbit-cqrs can inspect `container.providersMap`).
     container.register({ provide: Container, useValue: container });
     const scanner = new ModuleScanner();
-    const compiler = new ModuleCompiler(container, scanner);
+    const compiler = new ModuleCompiler(container, scanner, {
+      strictModuleBoundaries: options.strictModuleBoundaries === true,
+    });
     
     await compiler.compile(rootModule);
     
