@@ -7,14 +7,17 @@ export const METADATA_KEYS = {
 
   ROUTE_PATH: 'orbit:route:path',
   ROUTE_METHOD: 'orbit:route:method',
+  ROUTE_HOST: 'orbit:route:host',
 
   PARAM_TYPES: 'design:paramtypes',
   RETURN_TYPE: 'design:returntype',
   ROUTE_PARAMS: 'orbit:route:params',
 
   INJECT_TOKEN: 'orbit:inject:token',
+  PROPERTY_DEPS: 'orbit:inject:properties',
   SCOPE: 'orbit:scope',
   OPTIONAL: 'orbit:optional',
+  OPTIONAL_PROPERTIES: 'orbit:optional:properties',
 
   MODULE_IMPORTS: 'orbit:module:imports',
   MODULE_CONTROLLERS: 'orbit:module:controllers',

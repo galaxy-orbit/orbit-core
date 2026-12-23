@@ -13,6 +13,8 @@ import { Reflector } from '../metadata/reflection';
 import { REQUEST, APP_GUARD, APP_PIPE, APP_INTERCEPTOR, APP_FILTER } from '@galaxy-stack/orbit-common';
 import { Container } from '../container/container';
 import type { CompiledModule } from './module-scanner';
+import { collectModuleExportedProviders } from './module-exports';
+import { isForwardReference } from '../interfaces/module.interface';
 
 /** One dependency that crosses a module boundary without being visible. */
 export interface ModuleBoundaryViolation {
@@ -64,7 +66,16 @@ interface DependencyRef {
   optional: boolean;
 }
 
-/** Constructor dependencies of a class (used for providers, controllers and module classes). */
+/** Unwrap forwardRef(() => Target) to its target token (no-op otherwise). */
+function unwrapForwardRefToken(token: any): any {
+  return isForwardReference(token) ? token.forwardRef() : token;
+}
+
+/**
+ * Constructor and property dependencies of a class (used for providers,
+ * controllers and module classes). Property injection dependencies declared
+ * with `@Inject()` on a class field are included.
+ */
 function classDependencies(target: Type): DependencyRef[] {
   if (typeof target !== 'function') return [];
   const paramTypes = Reflector.getConstructorParams(target);
@@ -73,9 +84,19 @@ function classDependencies(target: Type): DependencyRef[] {
 
   for (let i = 0; i < paramTypes.length; i++) {
     const injected = Reflector.getInjectionToken(target, i);
-    const token = injected || paramTypes[i];
+    const token = unwrapForwardRefToken(injected || paramTypes[i]);
     if (!token || token === Object) continue;
     deps.push({ token, optional: Array.isArray(optionalIndices) && optionalIndices.includes(i) });
+  }
+
+  const propertyDeps: { key: string | symbol; token: any }[] =
+    Reflect.getMetadata(METADATA_KEYS.PROPERTY_DEPS, target) || [];
+  const optionalProperties: (string | symbol)[] =
+    Reflect.getMetadata(METADATA_KEYS.OPTIONAL_PROPERTIES, target) || [];
+  for (const prop of propertyDeps) {
+    const token = unwrapForwardRefToken(prop.token);
+    if (!token || token === Object) continue;
+    deps.push({ token, optional: optionalProperties.includes(prop.key) });
   }
   return deps;
 }
@@ -86,10 +107,13 @@ function providerDependencies(provider: Provider): DependencyRef[] {
     return classDependencies(provider);
   }
   if (isFactoryProvider(provider)) {
-    return (provider.inject || []).map((token) => ({ token, optional: false }));
+    return (provider.inject || []).map((token) => ({
+      token: unwrapForwardRefToken(token),
+      optional: false,
+    }));
   }
   if (isExistingProvider(provider)) {
-    return [{ token: provider.useExisting, optional: false }];
+    return [{ token: unwrapForwardRefToken(provider.useExisting), optional: false }];
   }
   if (isClassProvider(provider)) {
     return classDependencies(provider.useClass);
@@ -102,27 +126,15 @@ function providerDependencies(provider: Provider): DependencyRef[] {
 
 /**
  * Tokens a module makes visible to modules that import it: its own exported
- * providers plus anything it re-exports from its imports. Mirrors
+ * providers, anything it re-exports from its imports, and everything exported
+ * by modules listed in its `exports` (NestJS module re-exports). Mirrors
  * `ModuleCompiler.collectExportedProviders`.
  */
-function exportedTokensOf(module: CompiledModule, seen = new Set<CompiledModule>()): InjectionToken[] {
-  if (seen.has(module)) return [];
-  seen.add(module);
-
-  const exported = new Set<InjectionToken>();
-
-  for (const provider of module.providers) {
-    const token = getProviderToken(provider);
-    if (module.exports.includes(token)) exported.add(token);
-  }
-
-  for (const imported of module.imports) {
-    for (const token of exportedTokensOf(imported, seen)) {
-      if (module.exports.includes(token)) exported.add(token);
-    }
-  }
-
-  return [...exported];
+function exportedTokensOf(module: CompiledModule): InjectionToken[] {
+  // Shares the exact traversal used at registration time so a provider that
+  // is registered for an importer (re-exported module included) is never
+  // reported as a boundary violation.
+  return [...collectModuleExportedProviders(module).keys()];
 }
 
 /** Tokens a module may inject from its imports (non-transitive unless re-exported). */

@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { emitRequestTelemetry } from '../application/orbit-factory';
+import { emitRequestTelemetry, hasRequestTelemetryListeners } from '../application/orbit-factory';
 import type { Type } from '../interfaces/type.interface';
 import type { HttpMethod } from '../decorators/http-methods.decorator';
 import { METADATA_KEYS } from '../metadata/constants';
@@ -16,6 +16,8 @@ import { HttpException } from '../exceptions/http.exception';
 import {
   ParamType,
   getParamMetadata as readParamMetadata,
+  getHeaders,
+  getHttpCode,
   getRedirect,
   getRender,
   REQUEST,
@@ -24,8 +26,10 @@ import {
   type VersionValue,
 } from '@galaxy-stack/orbit-common';
 import type { RenderHook } from '../application/orbit-factory';
+import { getMatchedHostParams, getRequestHostInfo } from './host-matcher';
 
 export interface RouteDefinition {
+  /** Served path (includes the global prefix when configured; no URI version prefix). */
   path: string;
   method: HttpMethod;
   controller: Type;
@@ -38,6 +42,12 @@ export interface RouteDefinition {
    * version (when versioning is enabled) applies at routing time.
    */
   version?: VersionValue;
+  /**
+   * Host pattern(s) restricting this route (`@Controller({ host })` or
+   * `@Get({ path, host })`; a method-level host overrides the controller's).
+   * `undefined` means the route matches any host.
+   */
+  host?: string | string[];
 }
 
 /**
@@ -60,17 +70,69 @@ interface CachedParamInfo {
   hasHeaders: boolean;
   /** True when a multipart/form body must be parsed. */
   hasFile: boolean;
-  /** True when an async parameter (body/form/query/session/custom/ip) is present. */
+  /** True when a parameter requires async resolution (body/form/file/custom factory). */
   hasAsync: boolean;
   /** True when any parameter carries inline pipes. */
   hasInlinePipes: boolean;
+  /** True when any parameter carries a decorator-level validation schema. */
+  hasSchema: boolean;
   /** True when the handler declares @Res() / @Response(). */
   hasResponse: boolean;
+  /** True when a custom param decorator factory needs an ExecutionContext. */
+  hasFactory: boolean;
+}
+
+interface CachedHttpMetadata {
+  redirect?: { url: string; statusCode: number };
+  render?: string;
+  httpCode?: number;
+  headers?: Record<string, string>;
+  /** True when any @HttpCode/@Header/@Redirect/@Render metadata exists. */
+  hasAny: boolean;
 }
 
 const ROUTE_PARAMS_KEY = 'orbit:route:params';
-const HTTP_CODE_KEY = 'orbit:http-code';
-const HEADERS_KEY = 'orbit:headers';
+
+/**
+ * Fast query-string parser: avoids allocating URLSearchParams/entries for the
+ * common well-formed case. Falls back to URLSearchParams on malformed percent
+ * encoding so invalid input still matches the platform parser.
+ * Semantics: '+' -> space, percent-decoding, last duplicate key wins, empty
+ * values preserved, ';' is not a separator.
+ */
+function parseQueryParams(url: string): Record<string, string> {
+  const qi = url.indexOf('?');
+  if (qi === -1 || qi + 1 >= url.length) return {};
+  const query = url.slice(qi + 1);
+  const params: Record<string, string> = {};
+  let start = 0;
+  const len = query.length;
+  while (start < len) {
+    let end = query.indexOf('&', start);
+    if (end === -1) end = len;
+    if (end > start) {
+      const pair = query.slice(start, end);
+      const eq = pair.indexOf('=');
+      const rawKey = eq === -1 ? pair : pair.slice(0, eq);
+      const rawValue = eq === -1 ? '' : pair.slice(eq + 1);
+      let key: string;
+      let value: string;
+      try {
+        key = rawKey.includes('%') || rawKey.includes('+')
+          ? decodeURIComponent(rawKey.replace(/\+/g, ' '))
+          : rawKey;
+        value = rawValue.includes('%') || rawValue.includes('+')
+          ? decodeURIComponent(rawValue.replace(/\+/g, ' '))
+          : rawValue;
+      } catch {
+        return Object.fromEntries(new URLSearchParams(query));
+      }
+      params[key] = value;
+    }
+    start = end + 1;
+  }
+  return params;
+}
 
 export class RouteExplorer {
   private routes: RouteDefinition[] = [];
@@ -89,6 +151,7 @@ export class RouteExplorer {
 
   private async exploreController(controller: Type): Promise<void> {
     const controllerPath = Reflector.getControllerPath(controller);
+    const controllerHost = Reflector.getControllerHost(controller);
     const prototype = controller.prototype;
     const methodNames = Object.getOwnPropertyNames(prototype).filter(
       name => name !== 'constructor' && typeof prototype[name] === 'function'
@@ -109,6 +172,17 @@ export class RouteExplorer {
           methodName,
           handler,
         };
+
+        const methodHost = Reflect.getMetadata(METADATA_KEYS.ROUTE_HOST, prototype, methodName) as
+          | string
+          | string[]
+          | undefined;
+        // A method-level host overrides the controller host; without one the
+        // controller constraint applies to every route.
+        const host = methodHost !== undefined ? methodHost : controllerHost;
+        if (host !== undefined) {
+          route.host = host;
+        }
 
         const version = this.resolveRouteVersion(controller, prototype, methodName, handler);
         if (version !== undefined) {
@@ -158,12 +232,17 @@ export class RouteExplorer {
  */
 export class OrbitResponse {
   statusCode = 200;
-  private headersMap = new Headers();
+  /** Lazily created: handlers that never touch @Res() pay no Headers allocation. */
+  private headersMap: Headers | null = null;
   private bodyValue: BodyInit | null = null;
   private hasBody = false;
   sent = false;
 
   constructor(private readonly request?: Request) {}
+
+  private ensureHeaders(): Headers {
+    return (this.headersMap ??= new Headers());
+  }
 
   status(code: number): this {
     this.statusCode = code;
@@ -171,26 +250,26 @@ export class OrbitResponse {
   }
 
   header(name: string, value: string): this {
-    this.headersMap.set(name, value);
+    this.ensureHeaders().set(name, value);
     return this;
   }
   setHeader(name: string, value: string): this {
-    this.headersMap.set(name, value);
+    this.ensureHeaders().set(name, value);
     return this;
   }
   getHeader(name: string): string | null {
-    return this.headersMap.get(name);
+    return this.headersMap?.get(name) ?? null;
   }
   removeHeader(name: string): this {
-    this.headersMap.delete(name);
+    this.headersMap?.delete(name);
     return this;
   }
 
   json(body: any): this {
     this.bodyValue = JSON.stringify(body);
     this.hasBody = true;
-    if (!this.headersMap.has('content-type')) {
-      this.headersMap.set('content-type', 'application/json');
+    if (!this.headersMap?.has('content-type')) {
+      this.ensureHeaders().set('content-type', 'application/json');
     }
     this.sent = true;
     return this;
@@ -205,8 +284,8 @@ export class OrbitResponse {
       this.bodyValue = body as BodyInit;
     } else {
       this.bodyValue = JSON.stringify(body);
-      if (!this.headersMap.has('content-type')) {
-        this.headersMap.set('content-type', 'application/json');
+      if (!this.headersMap?.has('content-type')) {
+        this.ensureHeaders().set('content-type', 'application/json');
       }
     }
     this.hasBody = true;
@@ -220,7 +299,7 @@ export class OrbitResponse {
 
   redirect(url: string, status = 302): this {
     this.statusCode = status;
-    this.headersMap.set('location', url);
+    this.ensureHeaders().set('location', url);
     this.bodyValue = null;
     this.hasBody = false;
     this.sent = true;
@@ -229,20 +308,22 @@ export class OrbitResponse {
 
   /** True when at least one header was buffered on this controller. */
   hasHeaders(): boolean {
-    return [...this.headersMap.keys()].length > 0;
+    const headers = this.headersMap;
+    if (headers === null) return false;
+    for (const _ of headers.keys()) return true;
+    return false;
   }
 
   /** Iterate over buffered headers (used to merge guard/interceptor headers). */
   forEachHeader(callback: (name: string, value: string) => void): void {
-    this.headersMap.forEach((value, name) => callback(name, value));
+    this.headersMap?.forEach((value, name) => callback(name, value));
   }
 
   /** Build the Response buffered in this controller. */
   toResponse(): Response {
-    return new Response(this.hasBody ? this.bodyValue : null, {
-      status: this.statusCode,
-      headers: this.headersMap,
-    });
+    const body = this.hasBody ? this.bodyValue : null;
+    if (this.headersMap === null) return new Response(body, { status: this.statusCode });
+    return new Response(body, { status: this.statusCode, headers: this.headersMap });
   }
 }
 
@@ -261,6 +342,34 @@ export class RequestHandler {
 
   /** Sorted param metadata per controller+method, computed once. */
   private paramCache = new WeakMap<Type, Map<string, CachedParamInfo>>();
+  /** Compiled @HttpCode/@Header/@Redirect/@Render metadata per controller+method. */
+  private httpMetaCache = new WeakMap<Type, Map<string, CachedHttpMetadata>>();
+
+  private getHttpMetadata(target: Object, methodName: string): CachedHttpMetadata {
+    const controllerClass = (target as any).constructor as Type;
+    let byMethod = this.httpMetaCache.get(controllerClass);
+    if (!byMethod) {
+      byMethod = new Map();
+      this.httpMetaCache.set(controllerClass, byMethod);
+    }
+    let meta = byMethod.get(methodName);
+    if (!meta) {
+      const redirect = getRedirect(target, methodName);
+      const render = getRender(target, methodName);
+      const httpCode = getHttpCode(target, methodName);
+      const headers = getHeaders(target, methodName);
+      const hasHeaders = headers && Object.keys(headers).length > 0;
+      meta = {
+        redirect,
+        render,
+        httpCode,
+        headers: hasHeaders ? headers : undefined,
+        hasAny: Boolean(redirect || render || httpCode || hasHeaders),
+      };
+      byMethod.set(methodName, meta);
+    }
+    return meta;
+  }
 
   private getCachedParams(controllerClass: Type, methodName: string): CachedParamInfo {
     let byMethod = this.paramCache.get(controllerClass);
@@ -276,6 +385,8 @@ export class RequestHandler {
       const hasFile = sorted.some(m => m.type === ParamType.FILE || m.type === ParamType.FILES);
       const hasResponse = sorted.some(m => m.type === ParamType.RESPONSE);
       const hasInlinePipes = sorted.some(m => (m.pipes?.length ?? 0) > 0);
+      const hasSchema = sorted.some(m => m.schema !== undefined);
+      const hasFactory = sorted.some(m => m.type === ParamType.CUSTOM && !!m.factory);
       info = {
         sorted,
         maxIndex,
@@ -283,20 +394,17 @@ export class RequestHandler {
         hasBody: sorted.some(m => m.type === ParamType.BODY),
         hasHeaders: sorted.some(m => m.type === ParamType.HEADERS),
         hasFile,
+        // Query/headers/ip/session/custom host params resolve synchronously in
+        // resolveParamsSync; only bodies, uploads and custom factories need
+        // the async path.
         hasAsync:
           hasFile ||
-          sorted.some(m =>
-            m.type === ParamType.QUERY ||
-            m.type === ParamType.BODY ||
-            m.type === ParamType.HEADERS ||
-            m.type === ParamType.IP ||
-            m.type === ParamType.SESSION ||
-            m.type === ParamType.CUSTOM ||
-            m.type === ParamType.FILE ||
-            m.type === ParamType.FILES
-          ),
+          hasFactory ||
+          sorted.some(m => m.type === ParamType.BODY || m.type === ParamType.FILE || m.type === ParamType.FILES),
         hasInlinePipes,
+        hasSchema,
         hasResponse,
+        hasFactory,
       };
       byMethod.set(methodName, info);
     }
@@ -308,8 +416,19 @@ export class RequestHandler {
     request: Request,
     pathParams: Record<string, string>
   ): Promise<Response> {
-    // Every request runs inside its own AsyncLocalStorage scope so REQUEST-scoped
-    // providers (and the REQUEST token) are isolated per request/async chain.
+    // Request-scoped providers (and the REQUEST token) need their own
+    // AsyncLocalStorage scope per request. Fully static apps with no enhancers
+    // skip the ALS/Map allocation entirely. Routes with guards/pipes/
+    // interceptors/filters (or inline parameter pipes) still open a scope even
+    // when the container looks static: an enhancer class may be REQUEST-scoped
+    // and only auto-registered when the pipeline resolves it on first use.
+    if (
+      !this.container.hasRequestScopedProviders() &&
+      !this.pipeline.hasEnhancers(route.controller, route.methodName) &&
+      !this.getCachedParams(route.controller, route.methodName).hasInlinePipes
+    ) {
+      return this.handleInScope(route, request, pathParams);
+    }
     return this.container.runWithRequestScope(() => {
       this.container.setRequestValue(REQUEST, request);
       return this.handleInScope(route, request, pathParams);
@@ -321,19 +440,27 @@ export class RequestHandler {
     request: Request,
     pathParams: Record<string, string>
   ): Promise<Response> {
-    const startedAt = Date.now();
+    // Telemetry listeners are global and may be registered after listen(); check
+    // the live count, but skip Date.now()/object allocation when nobody listens.
+    const telemetry = hasRequestTelemetryListeners();
+    const startedAt = telemetry ? Date.now() : 0;
     let telemetryError: { name: string; message: string; stack?: string } | undefined;
 
     try {
-      const controllerInstance = await this.container.resolve(route.controller);
+      const controllerInstance = this.container.resolveIfReady(route.controller)
+        ?? await this.container.resolve(route.controller);
       const paramInfo = this.getCachedParams(route.controller, route.methodName);
       const hasPipes = this.pipeline.hasPipes(route.controller, route.methodName);
-      const needsAsyncArgs = paramInfo.hasAsync || hasPipes || paramInfo.hasInlinePipes;
-      // Always expose a response controller to the pipeline: guards/interceptors
-      // (e.g. throttler rate-limit headers) can write headers even when the
-      // handler does not use @Res(). The controller is returned to the handler
-      // only when it declares @Res()/@Response.
-      const responseController = new OrbitResponse(request);
+      const needsAsyncArgs = paramInfo.hasAsync || hasPipes || paramInfo.hasInlinePipes || paramInfo.hasSchema;
+      // The response controller is only observable through @Res() or through
+      // guards/interceptors that call context.getResponse() (e.g. throttler
+      // rate-limit headers). When neither exists, skip the allocation; its
+      // Headers map is lazy either way.
+      const needsResponseController = paramInfo.hasResponse || this.pipeline.hasEnhancers(route.controller, route.methodName);
+      const responseController = needsResponseController ? new OrbitResponse(request) : null;
+
+      const meta = this.getHttpMetadata(route.controller.prototype, route.methodName);
+      const method = controllerInstance[route.methodName];
 
       // Fast path: only path/request params and no pipes — resolve arguments
       // synchronously without parsing query string, body or headers.
@@ -348,12 +475,17 @@ export class RequestHandler {
               hasPipes,
               responseController
             );
-            const result = await controllerInstance[route.methodName](...args);
+            const result = await method.apply(controllerInstance, args);
             return this.normalizeResResult(result, responseController, paramInfo.hasResponse);
           }
         : () => {
             const args = this.resolveParamsSync(paramInfo, request, pathParams, responseController);
-            const result = controllerInstance[route.methodName](...args);
+            const result = method.apply(controllerInstance, args);
+            if (result !== null && typeof result === 'object' && typeof (result as any).then === 'function') {
+              return (result as Promise<any>).then((resolved) =>
+                this.normalizeResResult(resolved, responseController, paramInfo.hasResponse)
+              );
+            }
             return this.normalizeResResult(result, responseController, paramInfo.hasResponse);
           };
 
@@ -371,36 +503,41 @@ export class RequestHandler {
       // context.getResponse() (OrbitResponse) are merged into the final
       // response, including error responses (e.g. Retry-After on 429).
       const withControllerHeaders = this.mergeControllerHeaders(response, responseController);
-      const finalResponse = await this.applyHttpMetadata(withControllerHeaders, route.controller.prototype, route.methodName, request);
+      const metaResult = this.applyHttpMetadata(withControllerHeaders, meta, request);
+      const finalResponse = metaResult instanceof Response ? metaResult : await metaResult;
 
-      emitRequestTelemetry({
-        method: request.method,
-        path: route.path,
-        status: finalResponse.status,
-        durationMs: Date.now() - startedAt,
-      });
+      if (telemetry) {
+        emitRequestTelemetry({
+          method: request.method,
+          path: route.path,
+          status: finalResponse.status,
+          durationMs: Date.now() - startedAt,
+        });
+      }
 
       return finalResponse;
     } catch (error) {
-      telemetryError = {
-        name: (error as any)?.name ?? 'Error',
-        message: (error as any)?.message ?? String(error),
-        stack: (error as any)?.stack,
-      };
-      emitRequestTelemetry({
-        method: request.method,
-        path: route.path,
-        status: 500,
-        durationMs: Date.now() - startedAt,
-        error: telemetryError,
-      });
+      if (telemetry) {
+        telemetryError = {
+          name: (error as any)?.name ?? 'Error',
+          message: (error as any)?.message ?? String(error),
+          stack: (error as any)?.stack,
+        };
+        emitRequestTelemetry({
+          method: request.method,
+          path: route.path,
+          status: 500,
+          durationMs: Date.now() - startedAt,
+          error: telemetryError,
+        });
+      }
       throw error;
     }
   }
 
   /** Copy headers buffered on the response controller onto a Response. */
-  private mergeControllerHeaders(response: Response, controller: OrbitResponse): Response {
-    if (!controller.hasHeaders()) return response;
+  private mergeControllerHeaders(response: Response, controller: OrbitResponse | null): Response {
+    if (controller === null || !controller.hasHeaders()) return response;
     const headers = new Headers(response.headers);
     controller.forEachHeader((name, value) => headers.set(name, value));
     return new Response(response.body, {
@@ -437,8 +574,9 @@ export class RequestHandler {
   }
 
   /**
-   * Synchronous argument resolution for handlers that only consume
-   * @Param / @Req (no query string, body or header parsing needed).
+   * Synchronous argument resolution for handlers without pipes, bodies,
+   * uploads or custom decorator factories: @Param/@Req/@Res plus @Query,
+   * @Headers, @Ip, @Session and @HostParam.
    */
   private resolveParamsSync(
     info: CachedParamInfo,
@@ -451,6 +589,8 @@ export class RequestHandler {
     }
 
     const args: any[] = new Array(info.maxIndex + 1).fill(undefined);
+    let queryParams: Record<string, string> | undefined;
+    let headers: Record<string, string> | undefined;
     for (const param of info.sorted) {
       switch (param.type) {
         case ParamType.PARAM:
@@ -461,6 +601,25 @@ export class RequestHandler {
           break;
         case ParamType.RESPONSE:
           args[param.index] = responseController;
+          break;
+        case ParamType.QUERY:
+          queryParams ??= parseQueryParams(request.url);
+          args[param.index] = param.data ? queryParams[param.data] : queryParams;
+          break;
+        case ParamType.HEADERS:
+          headers ??= Object.fromEntries(request.headers.entries());
+          args[param.index] = param.data ? headers[String(param.data).toLowerCase()] : headers;
+          break;
+        case ParamType.IP:
+          args[param.index] = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
+          break;
+        case ParamType.SESSION:
+          args[param.index] = this.resolveSession(request);
+          break;
+        case ParamType.CUSTOM:
+          args[param.index] = param.hostParam
+            ? this.resolveHostParam(param.data, request)
+            : pathParams[param.data];
           break;
         default:
           args[param.index] = undefined;
@@ -487,21 +646,13 @@ export class RequestHandler {
       return [];
     }
 
-    let queryParams: Record<string, string> | undefined;
-    if (info.hasQuery) {
-      queryParams = {};
-      const qi = request.url.indexOf('?');
-      if (qi !== -1 && qi + 1 < request.url.length) {
-        for (const [key, value] of new URLSearchParams(request.url.slice(qi + 1))) {
-          queryParams[key] = value;
-        }
-      }
-    }
+    const queryParams = info.hasQuery ? parseQueryParams(request.url) : undefined;
 
     let body: any = undefined;
     let formData: FormData | undefined;
-    const contentType = request.headers.get('content-type') || '';
-    const isMultipart = contentType.includes('multipart/form-data');
+    const needsContentType = info.hasFile || info.hasBody;
+    const contentType = needsContentType ? (request.headers.get('content-type') || '') : '';
+    const isMultipart = needsContentType && contentType.includes('multipart/form-data');
 
     const hasRequestBody = request.method === 'POST' || request.method === 'PUT' || request.method === 'PATCH' || request.method === 'DELETE';
     if (isMultipart && (info.hasFile || info.hasBody)) {
@@ -544,13 +695,9 @@ export class RequestHandler {
       headers = Object.fromEntries(request.headers.entries());
     }
 
-    const executionContext = new ExecutionContextImpl(
-      request,
-      route.controller,
-      route.handler,
-      responseController
-    );
-
+    // Only custom param decorator factories receive an ExecutionContext;
+    // skip constructing it for every other handler.
+    let executionContext: ExecutionContextImpl | undefined;
     const args: any[] = new Array(info.maxIndex + 1).fill(undefined);
 
     for (const param of info.sorted) {
@@ -595,6 +742,12 @@ export class RequestHandler {
           if (param.hostParam) {
             value = this.resolveHostParam(param.data, request);
           } else if (param.factory) {
+            executionContext ??= new ExecutionContextImpl(
+              request,
+              route.controller,
+              route.handler,
+              responseController
+            );
             value = await param.factory(param.data, executionContext);
           } else {
             value = pathParams[param.data];
@@ -606,10 +759,10 @@ export class RequestHandler {
       }
 
       const inlinePipes = param.pipes ?? [];
-      if (hasPipes || inlinePipes.length > 0) {
+      if (hasPipes || inlinePipes.length > 0 || param.schema !== undefined) {
         const transformedValue = await this.pipeline.transformWithPipes(
           value,
-          { type: paramType, data: param.data, metatype: param.metatype },
+          { type: paramType, data: param.data, metatype: param.metatype, schema: param.schema },
           route.controller,
           controllerInstance,
           route.methodName,
@@ -644,18 +797,16 @@ export class RequestHandler {
   }
 
   private resolveHostParam(property: string | undefined, request: Request): any {
-    let host = '';
-    try {
-      host = new URL(request.url).hostname;
-    } catch {
-      host = request.headers.get('host') || '';
-    }
-    const hostHeader = request.headers.get('host');
-    if (!property) return host;
-    if (property === 'host') return host;
-    if (property === 'hostname') return hostHeader || host;
-    const parts = host.split('.');
-    // HostParam('sub') -> first label for sub.example.com (NestJS semantics).
+    const { hostname, rawHostHeader } = getRequestHostInfo(request);
+    // @HostParam('sub') returns the label captured by the route's host pattern
+    // (:sub.example.com -> sub='acme') when the request matched one.
+    const matched = getMatchedHostParams(request);
+    if (!property) return hostname;
+    if (property === 'host') return hostname;
+    if (property === 'hostname') return rawHostHeader || hostname;
+    if (matched && property in matched) return matched[property];
+    const parts = hostname.split('.');
+    // Fallback without a host pattern: first label for sub.example.com.
     if (parts.length > 1) return parts[0];
     return undefined;
   }
@@ -723,78 +874,27 @@ export class RequestHandler {
     return files;
   }
 
-  private async applyHttpMetadata(
+  /**
+   * Sync for the common @HttpCode/@Header case; returns a Promise only for
+   * @Redirect (dynamic) and @Render, which must read the handler body.
+   */
+  private applyHttpMetadata(
     response: Response,
-    target: Object,
-    methodName: string,
+    meta: CachedHttpMetadata,
     request?: Request
-  ): Promise<Response> {
-    const redirect = getRedirect(target, methodName);
-    if (redirect) {
-      // @Redirect(url, status). A handler may return { url, statusCode } or a
-      // URL string to override the static values (NestJS semantics).
-      let url = redirect.url;
-      let statusCode = redirect.statusCode;
-      let redirectResponse: Response | undefined;
+  ): Response | Promise<Response> {
+    if (!meta.hasAny) return response;
 
-      if (redirect.url) {
-        // Static redirect: ignore the handler body.
-        redirectResponse = new Response(null, { status: statusCode, headers: { location: url } });
-      } else {
-        // Dynamic redirect: read the URL from the handler result.
-        const text = await response.text().catch(() => '');
-        let parsed: any;
-        try { parsed = text ? JSON.parse(text) : undefined; } catch { parsed = text; }
-        if (typeof parsed === 'string') {
-          url = parsed;
-        } else if (parsed && typeof parsed === 'object') {
-          url = parsed.url ?? parsed.location ?? '';
-          if (typeof parsed.statusCode === 'number') statusCode = parsed.statusCode;
-        }
-        if (!url) {
-          return this.applyHeaders(new Response(null, { status: 500 }), response, target, methodName);
-        }
-        redirectResponse = new Response(null, { status: statusCode, headers: { location: url } });
-      }
-
-      // Keep headers declared with @Header() and set Location.
-      const headers = new Headers(response.headers);
-      headers.delete('content-type');
-      headers.delete('content-length');
-      headers.set('location', url);
-      const customHeaders = Reflect.getMetadata(HEADERS_KEY, target, methodName) as Record<string, string> | undefined;
-      if (customHeaders) {
-        for (const [key, value] of Object.entries(customHeaders)) headers.set(key, value);
-      }
-      return new Response(null, { status: redirectResponse.status, headers });
+    if (meta.redirect) {
+      return this.applyRedirectMetadata(response, meta.redirect, meta);
     }
 
-    const render = getRender(target, methodName);
-    if (render) {
-      const text = await response.text().catch(() => '');
-      let data: any;
-      try { data = text ? JSON.parse(text) : undefined; } catch { data = text; }
-
-      if (!this.renderHook) {
-        return new Response(
-          JSON.stringify({
-            statusCode: 501,
-            message: `Render is not configured: no view engine registered for template "${render}". Provide the \`render\` option to OrbitFactory.create()/OrbitApplication.`,
-            template: render,
-          }),
-          { status: 501, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
-
-      const rendered = await this.renderHook(render, data, request as Request);
-      const renderedResponse = rendered instanceof Response
-        ? rendered
-        : new Response(rendered, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
-      return this.applyHeaders(renderedResponse, renderedResponse, target, methodName);
+    if (meta.render) {
+      return this.applyRenderMetadata(response, meta.render, meta, request);
     }
 
-    const httpCode = Reflect.getMetadata(HTTP_CODE_KEY, target, methodName);
-    const customHeaders = Reflect.getMetadata(HEADERS_KEY, target, methodName) as Record<string, string> | undefined;
+    const httpCode = meta.httpCode;
+    const customHeaders = meta.headers;
 
     if (!httpCode && !customHeaders) {
       return response;
@@ -819,8 +919,77 @@ export class RequestHandler {
     });
   }
 
-  private applyHeaders(response: Response, _source: Response, target: Object, methodName: string): Response {
-    const customHeaders = Reflect.getMetadata(HEADERS_KEY, target, methodName) as Record<string, string> | undefined;
+  /** @Redirect(url, status): static url, or read { url, statusCode } from the handler body. */
+  private async applyRedirectMetadata(
+    response: Response,
+    redirect: { url: string; statusCode: number },
+    meta: CachedHttpMetadata
+  ): Promise<Response> {
+    let url = redirect.url;
+    let statusCode = redirect.statusCode;
+    let redirectResponse: Response | undefined;
+
+    if (redirect.url) {
+      // Static redirect: ignore the handler body.
+      redirectResponse = new Response(null, { status: statusCode, headers: { location: url } });
+    } else {
+      // Dynamic redirect: read the URL from the handler result.
+      const text = await response.text().catch(() => '');
+      let parsed: any;
+      try { parsed = text ? JSON.parse(text) : undefined; } catch { parsed = text; }
+      if (typeof parsed === 'string') {
+        url = parsed;
+      } else if (parsed && typeof parsed === 'object') {
+        url = parsed.url ?? parsed.location ?? '';
+        if (typeof parsed.statusCode === 'number') statusCode = parsed.statusCode;
+      }
+      if (!url) {
+        return this.applyHeaders(new Response(null, { status: 500 }), meta);
+      }
+      redirectResponse = new Response(null, { status: statusCode, headers: { location: url } });
+    }
+
+    // Keep headers declared with @Header() and set Location.
+    const headers = new Headers(response.headers);
+    headers.delete('content-type');
+    headers.delete('content-length');
+    headers.set('location', url);
+    if (meta.headers) {
+      for (const [key, value] of Object.entries(meta.headers)) headers.set(key, value);
+    }
+    return new Response(null, { status: redirectResponse.status, headers });
+  }
+
+  private async applyRenderMetadata(
+    response: Response,
+    render: string,
+    meta: CachedHttpMetadata,
+    request?: Request
+  ): Promise<Response> {
+    const text = await response.text().catch(() => '');
+    let data: any;
+    try { data = text ? JSON.parse(text) : undefined; } catch { data = text; }
+
+    if (!this.renderHook) {
+      return new Response(
+        JSON.stringify({
+          statusCode: 501,
+          message: `Render is not configured: no view engine registered for template "${render}". Provide the \`render\` option to OrbitFactory.create()/OrbitApplication.`,
+          template: render,
+        }),
+        { status: 501, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    const rendered = await this.renderHook(render, data, request as Request);
+    const renderedResponse = rendered instanceof Response
+      ? rendered
+      : new Response(rendered, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    return this.applyHeaders(renderedResponse, meta);
+  }
+
+  private applyHeaders(response: Response, meta: CachedHttpMetadata): Response {
+    const customHeaders = meta.headers;
     if (!customHeaders) return response;
     const headers = new Headers(response.headers);
     for (const [key, value] of Object.entries(customHeaders)) headers.set(key, value);

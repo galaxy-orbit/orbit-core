@@ -10,11 +10,14 @@ import type { Provider } from './provider.interface';
  */
 export type ModuleImport = Type | DynamicModule | ForwardReference | (() => Type | DynamicModule);
 
+/** An entry of `@Module({ exports })`: a token, provider, module class, dynamic module or forwardRef. */
+export type ModuleExport = InjectionToken | Provider | DynamicModule | ForwardReference;
+
 export interface ModuleMetadata {
   imports?: ModuleImport[];
   controllers?: Type[];
   providers?: Provider[];
-  exports?: (InjectionToken | Provider)[];
+  exports?: ModuleExport[];
   global?: boolean;
 }
 

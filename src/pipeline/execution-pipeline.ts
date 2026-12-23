@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import type { Container } from '../container/container';
 import type { Type, InjectionToken } from '../interfaces/type.interface';
 import { HttpException } from '../exceptions/http.exception';
+import { ValidationPipe } from '@galaxy-stack/orbit-common';
 import {
   getCatchExceptions,
   type ArgumentMetadata,
@@ -43,6 +44,15 @@ const GUARDS_KEY = 'orbit:guards';
 const PIPES_KEY = 'orbit:pipes';
 const INTERCEPTORS_KEY = 'orbit:interceptors';
 const EXCEPTION_FILTERS_KEY = 'orbit:exception-filters';
+
+/**
+ * Immutable shared header holders for JSON responses. Response constructors
+ * copy headers at construction, so reusing these across responses is safe and
+ * avoids allocating a Headers/init object on every request.
+ */
+const JSON_HEADERS = new Headers({ 'Content-Type': 'application/json' });
+const FORBIDDEN_BODY = JSON.stringify({ statusCode: 403, message: 'Forbidden' });
+const INTERNAL_ERROR_BODY = JSON.stringify({ statusCode: 500, message: 'Internal Server Error' });
 
 /**
  * Runtime implementation of the canonical ExecutionContext contract.
@@ -201,6 +211,21 @@ export class ExecutionPipeline {
     return this.getCachedMeta(controllerClass, methodName).pipes.length > 0;
   }
 
+  /** True when global or route-level enhancers exist for this handler. */
+  hasEnhancers(controllerClass: Type, methodName: string): boolean {
+    const meta = this.getCachedMeta(controllerClass, methodName);
+    if (meta.guards.length > 0 || meta.interceptors.length > 0 || meta.filters.length > 0 || meta.pipes.length > 0) {
+      return true;
+    }
+    const { tokens, instances } = this.globalEnhancers;
+    return (
+      tokens.guards.length + instances.guards.length > 0 ||
+      tokens.interceptors.length + instances.interceptors.length > 0 ||
+      tokens.filters.length + instances.filters.length > 0 ||
+      tokens.pipes.length + instances.pipes.length > 0
+    );
+  }
+
   async execute(
     request: Request,
     controllerClass: Type,
@@ -241,10 +266,7 @@ export class ExecutionPipeline {
     try {
       const guardsPassed = await this.runGuards(guards, context);
       if (!guardsPassed) {
-        return new Response(JSON.stringify({ statusCode: 403, message: 'Forbidden' }), {
-          status: 403,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return new Response(FORBIDDEN_BODY, { status: 403, headers: JSON_HEADERS });
       }
 
       const result = await this.runInterceptors(interceptors, context, handlerFn);
@@ -320,12 +342,27 @@ export class ExecutionPipeline {
     ];
 
     let result = value;
+    let ranPipe = false;
     for (const pipeInstance of await this.resolveEnhancers(pipes)) {
       if (typeof pipeInstance?.transform !== 'function') continue;
+      ranPipe = true;
       result = await pipeInstance.transform(result, metadata);
+    }
+
+    // Parameter-level schema (@Body({ schema }), @Query('q', { schema })) is
+    // validated automatically when no explicit pipe was attached. Pipes that
+    // were explicitly attached receive `metadata.schema` and own validation.
+    if (!ranPipe && metadata.schema) {
+      if (this.schemaValidationPipe === null) {
+        this.schemaValidationPipe = new ValidationPipe();
+      }
+      result = await this.schemaValidationPipe.transform(result, metadata);
     }
     return result;
   }
+
+  /** Lazily-created ValidationPipe used for parameter-decorator schemas. */
+  private schemaValidationPipe: ValidationPipe | null = null;
 
   private async handleException(
     error: any,
@@ -343,21 +380,12 @@ export class ExecutionPipeline {
       const status = error.getStatus();
       return new Response(
         JSON.stringify({ statusCode: status, message: error.message }),
-        {
-          status,
-          headers: { 'Content-Type': 'application/json' },
-        }
+        { status, headers: JSON_HEADERS }
       );
     }
 
     console.error('Unhandled exception:', error);
-    return new Response(
-      JSON.stringify({ statusCode: 500, message: 'Internal Server Error' }),
-      {
-        status: 500,
-        headers: { 'Content-Type': 'application/json' },
-      }
-    );
+    return new Response(INTERNAL_ERROR_BODY, { status: 500, headers: JSON_HEADERS });
   }
 
   /**
@@ -418,10 +446,8 @@ export class ExecutionPipeline {
       return new Response(null, { status: 204 });
     }
 
-    return new Response(JSON.stringify(result), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    const body = JSON.stringify(result);
+    return new Response(body, { status: 200, headers: JSON_HEADERS });
   }
 
   private getGuards(controllerClass: Type, instance: any, methodName: string): any[] {

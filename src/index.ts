@@ -10,6 +10,7 @@ export * from './application';
 export * from './pipeline';
 export * from './exceptions';
 export * from './pipes';
+export { HttpStatus } from '@galaxy-stack/orbit-common';
 export * from './middleware';
 export * from './lifecycle';
 export * from './versioning/versioning';

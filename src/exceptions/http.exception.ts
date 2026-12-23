@@ -21,4 +21,12 @@ export {
   BadGatewayException,
   ServiceUnavailableException,
   GatewayTimeoutException,
+  RequestTimeoutException,
+  PreconditionFailedException,
+  ImATeapotException,
+  MisdirectedException,
+  LockedException,
+  FailedDependencyException,
+  HttpVersionNotSupportedException,
+  IntrinsicException,
 } from '@galaxy-stack/orbit-common';

@@ -1,7 +1,7 @@
 import 'reflect-metadata';
 import type { Type, InjectionToken } from '../interfaces/type.interface';
 import type { Provider } from '../interfaces/provider.interface';
-import type { ModuleMetadata, DynamicModule, ModuleImport } from '../interfaces/module.interface';
+import type { ModuleMetadata, DynamicModule, ModuleImport, ModuleExport } from '../interfaces/module.interface';
 import { isForwardReference } from '../interfaces/module.interface';
 import { METADATA_KEYS } from '../metadata/constants';
 import { Container } from '../container/container';
@@ -12,6 +12,7 @@ import {
   type MiddlewareConfiguration 
 } from '../middleware/middleware-consumer';
 import { validateModuleBoundaries, ModuleBoundaryError, type ModuleBoundaryViolation } from './module-boundaries';
+import { normalizeExports, collectImportedVisibleProviders } from './module-exports';
 
 export interface CompiledModule {
   metatype: Type;
@@ -124,13 +125,10 @@ export class ModuleScanner {
     };
   }
 
-  private resolveExports(exports: (InjectionToken | Provider)[]): InjectionToken[] {
-    return exports.map(exp => {
-      if (typeof exp === 'function') return exp;
-      if (typeof exp === 'string' || typeof exp === 'symbol') return exp;
-      if ('provide' in exp) return exp.provide;
-      return exp;
-    });
+  private resolveExports(exports: ModuleExport[]): InjectionToken[] {
+    // Normalizes provider objects, dynamic modules, module classes and
+    // forwardRef(...) entries into export tokens (module re-exports included).
+    return normalizeExports(exports);
   }
 
   private isDynamicModule(module: any): module is DynamicModule {
@@ -377,27 +375,17 @@ export class ModuleCompiler {
     }
   }
 
+  /**
+   * Providers exported by the given imported modules, transitively.
+   *
+   * Resolves module classes in `exports` (including dynamic modules, which are
+   * normalized to their class, and `forwardRef` wrappers): everything the
+   * re-exported module exports becomes visible to the importer, and so on
+   * through nested imports. Diamond imports dedupe by provider token while
+   * distinct dynamic modules built from the same class are all traversed.
+   */
   private collectExportedProviders(imports: CompiledModule[]): Provider[] {
-    const providers: Provider[] = [];
-    
-    for (const importedModule of imports) {
-      for (const provider of importedModule.providers) {
-        const token = this.getProviderToken(provider);
-        if (importedModule.exports.includes(token)) {
-          providers.push(provider);
-        }
-      }
-      
-      const nestedExports = this.collectExportedProviders(importedModule.imports);
-      for (const nested of nestedExports) {
-        const token = this.getProviderToken(nested);
-        if (importedModule.exports.includes(token)) {
-          providers.push(nested);
-        }
-      }
-    }
-    
-    return providers;
+    return collectImportedVisibleProviders(imports);
   }
 
   private getProviderToken(provider: Provider): InjectionToken {

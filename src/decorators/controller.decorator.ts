@@ -6,6 +6,7 @@ export interface ControllerOptions {
   /** Route prefix, e.g. `'users'` or `'api/users'`. */
   path?: string;
   /** Required Host header (exact match or `*.example.com` wildcard). */
+  /** Host pattern(s): exact (`admin.example.com`), `:sub.example.com` or `*.example.com`. */
   host?: string | string[];
   /**
    * API version(s) handled by every route in this controller. A handler-level

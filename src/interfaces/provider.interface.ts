@@ -20,7 +20,8 @@ export interface ValueProvider<T = any> {
 export interface FactoryProvider<T = any> {
   provide: InjectionToken<T>;
   useFactory: (...args: any[]) => T | Promise<T>;
-  inject?: InjectionToken[];
+  /** Dependencies to inject; may be wrapped in forwardRef(() => Token). */
+  inject?: any[];
   scope?: Scope;
 }
 

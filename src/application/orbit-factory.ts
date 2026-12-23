@@ -1,10 +1,24 @@
 import 'reflect-metadata';
-import { applySecureHeaderRecord, buildSecureHeaders, type SecureHeaderOptions } from '@galaxy-stack/orbit-common';
-import type { Type } from '../interfaces/type.interface';
+import {
+  applySecureHeaderRecord,
+  buildSecureHeaders,
+  IntrinsicException,
+  RequestMethod,
+  type SecureHeaderOptions,
+} from '@galaxy-stack/orbit-common';
+import type { Type, InjectionToken } from '../interfaces/type.interface';
 import type { DynamicModule } from '../interfaces/module.interface';
 import { Container } from '../container/container';
 import { ModuleScanner, ModuleCompiler } from '../module/module-scanner';
 import { RouteExplorer, RequestHandler, type RouteDefinition } from '../router/route-explorer';
+import {
+  compileHostPatterns,
+  getRequestHostInfo,
+  matchHostPatterns,
+  setMatchedHostParams,
+  type CompiledHostPatterns,
+} from '../router/host-matcher';
+import { Reflector } from '../metadata/reflection';
 import {
   VersioningManager,
   VersioningType,
@@ -71,6 +85,49 @@ export type RenderHook = (
   request: Request
 ) => string | Response | Promise<string | Response>;
 
+/** One entry of `setGlobalPrefix(prefix, { exclude })`. */
+export interface GlobalPrefixExcludeRoute {
+  path: string;
+  /** Method(s) to exclude; omitted or `RequestMethod.ALL` excludes every method. */
+  method?: RequestMethod | string | (RequestMethod | string)[];
+}
+
+export interface GlobalPrefixOptions {
+  exclude?: (string | GlobalPrefixExcludeRoute)[];
+}
+
+/**
+ * Normalize a global prefix: leading slash added, trailing slash stripped,
+ * empty/`'/'` becomes `''`. `'api'`, `'/api'` and `'api/'` all become `/api`.
+ */
+export function normalizeGlobalPrefix(prefix: string | undefined | null): string {
+  if (!prefix) return '';
+  const cleaned = String(prefix).trim().replace(/^\/+|\/+$/g, '').replace(/\/+/g, '/');
+  return cleaned ? `/${cleaned}` : '';
+}
+
+/** Nest numeric RequestMethod order, for callers passing Nest-style numbers. */
+const NEST_REQUEST_METHOD_NAMES = [
+  'GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'ALL', 'OPTIONS', 'HEAD', 'SEARCH',
+  'PROPFIND', 'PROPPATCH', 'MKCOL', 'COPY', 'MOVE', 'LOCK', 'UNLOCK', 'QUERY',
+];
+
+/** Normalize a method value from `exclude` to an uppercase method name. */
+function normalizeRequestMethod(raw: unknown): string {
+  if (typeof raw === 'number') {
+    return NEST_REQUEST_METHOD_NAMES[raw] ?? String(raw);
+  }
+  return String(raw).toUpperCase();
+}
+
+/** Normalize a route/exclusion path for exact comparison (leading slash, no trailing slash). */
+function normalizeMatchPath(path: string | undefined | null): string {
+  const raw = String(path ?? '').trim();
+  if (!raw || raw === '/') return '/';
+  const cleaned = raw.replace(/^\/+|\/+$/g, '').replace(/\/+/g, '/');
+  return `/${cleaned}`;
+}
+
 /** A route plus the concrete path/version it is registered under. */
 interface IndexedRoute {
   route: RouteDefinition;
@@ -78,6 +135,8 @@ interface IndexedRoute {
   version: VersionValue | undefined;
   /** Concrete path: expanded with the version segment for URI versioning. */
   path: string;
+  /** Compiled host constraint for this route, or null when it matches any host. */
+  hostMatchers: CompiledHostPatterns | null;
 }
 
 interface CompiledRoute extends IndexedRoute {
@@ -96,6 +155,13 @@ export class OrbitApplication {
   private staticRouteIndex = new Map<string, Map<string, IndexedRoute[]>>();
   /** All routes (base and version-expanded) with pre-split segments for fallback matching. */
   private compiledRoutes: CompiledRoute[] = [];
+  /** Global prefix from setGlobalPrefix(), normalized ('/api') or '' when unset. */
+  private globalPrefix = '';
+  private globalPrefixOptions: GlobalPrefixOptions = {};
+  /** Unprefixed controller/method path per route (used to re-apply prefixes). */
+  private routeBasePaths = new WeakMap<RouteDefinition, string>();
+  /** True when at least one registered route has a host constraint (hot-path gate). */
+  private hasHostRestrictedRoutes = false;
   /** App-owned API versioning state; null until enableVersioning() is called. */
   private versioningManager: VersioningManager | null = null;
   private versioningOptions: ResolvedVersioningOptions | null = null;
@@ -137,7 +203,110 @@ export class OrbitApplication {
 
   setRoutes(routes: RouteDefinition[]): void {
     this.routes = routes;
+    for (const route of routes) {
+      if (!this.routeBasePaths.has(route)) {
+        this.routeBasePaths.set(route, route.path);
+      }
+    }
+    this.applyGlobalPrefixToRoutes();
     this.buildRouteIndex(routes);
+  }
+
+  /**
+   * Prefix every route with a global path prefix (NestJS-compatible).
+   *
+   * Composition order: global prefix → URI version prefix → controller path →
+   * method path. The prefix is normalized (leading `/` added, trailing `/`
+   * stripped); `'api'`, `'/api'` and `'api/'` are equivalent. Chainable.
+   *
+   * `options.exclude` keeps selected routes at their unprefixed paths; entries
+   * are path strings (all methods) or `{ path, method }` objects where
+   * `method` is a `RequestMethod` / method string (or an array). Exclusion
+   * paths are matched against the declared controller/method path, without the
+   * global prefix and without the URI version prefix.
+   *
+   * Calling this rebuilds the route index; call it before `listen()`.
+   */
+  setGlobalPrefix(prefix: string, options: GlobalPrefixOptions = {}): this {
+    this.globalPrefix = normalizeGlobalPrefix(prefix);
+    this.globalPrefixOptions = { ...(options || {}) };
+    this.applyGlobalPrefixToRoutes();
+    this.buildRouteIndex(this.routes);
+    return this;
+  }
+
+  /** Configured global prefix ('/api'), or '' when unset. */
+  getGlobalPrefix(): string {
+    return this.globalPrefix;
+  }
+
+  /** Options passed to setGlobalPrefix() ({ exclude? }), or {} when unset. */
+  getGlobalPrefixOptions(): GlobalPrefixOptions {
+    return this.globalPrefixOptions;
+  }
+
+  /** Update route.path to include the global prefix unless the route is excluded. */
+  private applyGlobalPrefixToRoutes(): void {
+    for (const route of this.routes) {
+      const basePath = this.routeBasePaths.get(route) ?? route.path;
+      this.routeBasePaths.set(route, basePath);
+      route.path = this.isExcludedFromGlobalPrefix(basePath, route.method)
+        ? basePath
+        : this.prependGlobalPrefix(basePath);
+    }
+  }
+
+  private prependGlobalPrefix(basePath: string): string {
+    if (!this.globalPrefix) return basePath;
+    if (basePath === '/' || basePath === '') return this.globalPrefix;
+    return this.globalPrefix + basePath;
+  }
+
+  /** Whether a declared (unprefixed, unversioned) route is excluded from the prefix. */
+  private isExcludedFromGlobalPrefix(basePath: string, method: string): boolean {
+    const exclude = this.globalPrefixOptions.exclude;
+    if (!exclude || exclude.length === 0) return false;
+    for (const entry of exclude) {
+      if (entry === null || entry === undefined) continue;
+      const entryPath = typeof entry === 'string' ? entry : entry.path;
+      if (typeof entryPath !== 'string') continue;
+      if (typeof entry !== 'string' && !this.methodMatchesExclusion(entry.method, method)) continue;
+      if (this.matchExcludedPath(normalizeMatchPath(entryPath), basePath)) return true;
+    }
+    return false;
+  }
+
+  private methodMatchesExclusion(
+    excluded: GlobalPrefixExcludeRoute['method'],
+    method: string
+  ): boolean {
+    if (excluded === undefined || excluded === null) return true;
+    const list = Array.isArray(excluded) ? excluded : [excluded];
+    const upper = method.toUpperCase();
+    return list.some(raw => {
+      const value = normalizeRequestMethod(raw);
+      return value === 'ALL' || value === upper;
+    });
+  }
+
+  /**
+   * Match an exclusion pattern against a declared route path. Static segments
+   * compare exactly; `:param` matches one segment and a trailing `*` matches
+   * the rest of the path.
+   */
+  private matchExcludedPath(pattern: string, routePath: string): boolean {
+    if (pattern === routePath) return true;
+    const patternSegments = pattern.split('/').filter(Boolean);
+    const pathSegments = routePath.split('/').filter(Boolean);
+    for (let i = 0; i < patternSegments.length; i++) {
+      const patternPart = patternSegments[i];
+      if (patternPart === '*') return true;
+      const pathPart = pathSegments[i];
+      if (pathPart === undefined) return false;
+      if (patternPart.startsWith(':')) continue;
+      if (patternPart !== pathPart) return false;
+    }
+    return patternSegments.length === pathSegments.length;
   }
 
   /**
@@ -180,17 +349,29 @@ export class OrbitApplication {
     this.staticRouteIndex.clear();
     this.compiledRoutes = [];
     const options = this.versioningOptions;
+    this.hasHostRestrictedRoutes = false;
 
     for (const route of routes) {
+      // Composition order: global prefix -> URI version prefix -> controller ->
+      // method path. route.path holds [prefix]+controller+method; expand the
+      // URI version on the unprefixed base path, then prepend the prefix back
+      // unless the route is excluded from it.
+      const basePath = this.routeBasePaths.get(route) ?? route.path;
       // Explicit metadata wins over the app default; VERSION_NEUTRAL is never
       // replaced by defaultVersion. Without versioning, versions are ignored.
       const version = options ? resolveEffectiveVersion(route.version, options) : undefined;
-      const registeredPaths = options
-        ? expandVersionedRoutePaths(route.path, version, options)
-        : [route.path];
+      const expandedPaths = options
+        ? expandVersionedRoutePaths(basePath, version, options)
+        : [basePath];
+      const excluded = this.isExcludedFromGlobalPrefix(basePath, route.method);
+      const registeredPaths = excluded || !this.globalPrefix
+        ? expandedPaths
+        : expandedPaths.map(p => this.prependGlobalPrefix(p));
+      const hostMatchers = compileHostPatterns(route.host);
+      if (hostMatchers) this.hasHostRestrictedRoutes = true;
 
       for (const path of registeredPaths) {
-        const entry: IndexedRoute = { route, version, path };
+        const entry: IndexedRoute = { route, version, path, hostMatchers };
         const hasParams = path.includes(':') || path.includes('*');
         this.compiledRoutes.push({
           ...entry,
@@ -198,6 +379,8 @@ export class OrbitApplication {
           hasWildcard: path.endsWith('*'),
         });
 
+        // Host-restricted routes also live in the static index; the hot path
+        // checks host only when hasHostRestrictedRoutes is true.
         if (!hasParams && route.method !== 'ALL') {
           let byMethod = this.staticRouteIndex.get(path);
           if (!byMethod) {
@@ -263,18 +446,38 @@ export class OrbitApplication {
    * version (e.g. `/v2/middleware` when only `/v1/middleware` exists).
    */
   private getMiddlewarePathnames(pathname: string): string[] {
+    const candidates: string[] = [pathname];
+
+    // Serve-path candidates under a global prefix: middleware declared against
+    // controller paths (`forRoutes(SomeController)` -> /users) matches
+    // /api/users, while patterns written with the prefix match the raw path.
+    if (this.globalPrefix && pathname !== this.globalPrefix && pathname.startsWith(this.globalPrefix + '/')) {
+      const strippedPrefix = pathname.slice(this.globalPrefix.length) || '/';
+      if (strippedPrefix !== pathname && this.isRegisteredRoutePath(pathname)) {
+        candidates.push(strippedPrefix);
+      }
+    }
+
     if (
-      !this.versioningOptions ||
-      this.versioningOptions.type !== VersioningType.URI ||
-      !this.versioningManager
+      this.versioningOptions &&
+      this.versioningOptions.type === VersioningType.URI &&
+      this.versioningManager
     ) {
-      return [pathname];
+      const addVersionStripped = (candidate: string) => {
+        const { path: stripped, version } = this.versioningManager!.stripLeadingVersionFromPath(candidate);
+        if (version !== null && stripped !== candidate && this.isRegisteredRoutePath(pathname)) {
+          if (!candidates.includes(stripped)) candidates.push(stripped);
+          // /api/v1/users -> /api/users (prefix kept) is another useful candidate.
+          if (this.globalPrefix && stripped.startsWith(this.globalPrefix + '/')) {
+            const withoutPrefix = stripped.slice(this.globalPrefix.length) || '/';
+            if (!candidates.includes(withoutPrefix)) candidates.push(withoutPrefix);
+          }
+        }
+      };
+      for (const candidate of [...candidates]) addVersionStripped(candidate);
     }
-    const { path: stripped, version } = this.versioningManager.stripLeadingVersionFromPath(pathname);
-    if (version !== null && stripped !== pathname && this.isRegisteredRoutePath(pathname)) {
-      return [pathname, stripped];
-    }
-    return [pathname];
+
+    return candidates;
   }
 
   /** Whether a concrete pathname matches any registered route pattern. */
@@ -390,9 +593,7 @@ export class OrbitApplication {
     this.server = Bun.serve({
       port: listenPort,
       hostname,
-      fetch: async (request: Request) => {
-        return this.handleRequest(request, requestHandler);
-      },
+      fetch: (request: Request) => this.handleRequest(request, requestHandler),
     });
 
     // When port 0 is requested, reflect the ephemeral port Bun actually bound.
@@ -487,6 +688,45 @@ export class OrbitApplication {
 
   getServer() {
     return this.server;
+  }
+
+  /** Underlying Bun HTTP server, or null before listen() (NestJS-compatible alias). */
+  getHttpServer() {
+    return this.server;
+  }
+
+  /**
+   * Resolve a provider from the DI container (NestJS-compatible DI helper, not
+   * a route-registration shortcut).
+   *
+   * @param token Provider token (class, string, symbol)
+   * @param options.strict Default true: throw a clear error when the token is
+   *   not registered. Pass `{ strict: false }` to receive `undefined`.
+   */
+  async get<T = any>(
+    token: InjectionToken<T>,
+    options: { strict?: boolean } = {}
+  ): Promise<T> {
+    const strict = options?.strict !== false;
+    if (strict) {
+      return this.container.resolve<T>(token);
+    }
+    if (!this.container.has(token)) {
+      return undefined as unknown as T;
+    }
+    try {
+      return await this.container.resolve<T>(token);
+    } catch {
+      return undefined as unknown as T;
+    }
+  }
+
+  /** Alias of get(token, options) for NestJS parity. */
+  async resolve<T = any>(
+    token: InjectionToken<T>,
+    options: { strict?: boolean } = {}
+  ): Promise<T> {
+    return this.get<T>(token, options);
   }
 
   private setupGracefulShutdown(): void {
@@ -633,13 +873,25 @@ export class OrbitApplication {
         ? this.versioningManager!.extractRequestVersion(request)
         : null;
 
-    // Fast path: static route — map lookups in registration order, zero allocations.
+    // Host info is only computed when at least one route is host-restricted, so
+    // apps without host patterns pay nothing on the hot path.
+    let hostname: string | undefined;
+    const getHostname = (): string => {
+      if (hostname === undefined) hostname = getRequestHostInfo(request).hostname;
+      return hostname;
+    };
+
+    // Fast path: static route — map lookups in registration order, minimal allocations.
     const byMethod = this.staticRouteIndex.get(pathname);
     if (byMethod) {
       const candidates = byMethod.get(method);
       if (candidates) {
         for (const candidate of candidates) {
           if (!this.matchesRouteVersion(requestVersion, candidate.version, versioning)) continue;
+          if (this.hasHostRestrictedRoutes) {
+            const matchedHost = this.matchRouteHost(request, candidate, getHostname());
+            if (!matchedHost.matched) continue;
+          }
           try {
             return await handler.handle(candidate.route, request, OrbitApplication.EMPTY_PARAMS);
           } catch (error) {
@@ -651,26 +903,47 @@ export class OrbitApplication {
 
     // Fallback: param/wildcard routes, ALL routes, and edge cases such as
     // trailing slashes — preserves registration order; the first candidate
-    // whose path and version match handles the request.
+    // whose path, version and host match handles the request.
     const pathSegments = pathname.split('/').filter(Boolean);
     for (const compiled of this.compiledRoutes) {
       if (compiled.route.method !== method && compiled.route.method !== 'ALL') continue;
       if (!this.matchesRouteVersion(requestVersion, compiled.version, versioning)) continue;
 
       const params = this.matchSegments(compiled.segments, pathSegments, compiled.hasWildcard);
-      if (params !== null) {
-        try {
-          return await handler.handle(compiled.route, request, params);
-        } catch (error) {
-          return this.handleError(error);
-        }
+      if (params === null) continue;
+
+      // Host is checked after the path matched so host params are only recorded
+      // for the route that actually wins the request.
+      if (this.hasHostRestrictedRoutes) {
+        const matchedHost = this.matchRouteHost(request, compiled, getHostname());
+        if (!matchedHost.matched) continue;
+      }
+
+      try {
+        return await handler.handle(compiled.route, request, params);
+      } catch (error) {
+        return this.handleError(error);
       }
     }
 
-    return new Response(
-      JSON.stringify({ statusCode: 404, message: 'Not Found' }),
-      { status: 404, headers: { 'Content-Type': 'application/json' } }
-    );
+    return new Response(NOT_FOUND_BODY, { status: 404, headers: JSON_RESPONSE_HEADERS });
+  }
+
+  /**
+   * Evaluate a route's host constraint for a request. Records captured
+   * `:param` labels on the request for `@HostParam()`. Routes without a host
+   * constraint always match.
+   */
+  private matchRouteHost(
+    request: Request,
+    entry: IndexedRoute,
+    hostname: string
+  ): { matched: boolean } {
+    if (!entry.hostMatchers) return { matched: true };
+    const params = matchHostPatterns(entry.hostMatchers, hostname);
+    if (params === null) return { matched: false };
+    setMatchedHostParams(request, params);
+    return { matched: true };
   }
 
   /** Shared empty params object for static routes (handlers only read it). */
@@ -715,21 +988,18 @@ export class OrbitApplication {
       const httpError = error as { getStatus(): number; toJSON(): object };
       return new Response(
         JSON.stringify(httpError.toJSON()),
-        { status: httpError.getStatus(), headers: { 'Content-Type': 'application/json' } }
+        { status: httpError.getStatus(), headers: JSON_RESPONSE_HEADERS }
       );
     }
 
     if (error instanceof Error) {
       return new Response(
         JSON.stringify({ statusCode: 500, message: error.message, error: error.name }),
-        { status: 500, headers: { 'Content-Type': 'application/json' } }
+        { status: 500, headers: JSON_RESPONSE_HEADERS }
       );
     }
 
-    return new Response(
-      JSON.stringify({ statusCode: 500, message: 'Internal Server Error' }),
-      { status: 500, headers: { 'Content-Type': 'application/json' } }
-    );
+    return new Response(INTERNAL_ERROR_BODY, { status: 500, headers: JSON_RESPONSE_HEADERS });
   }
 
   private log(message: string): void {
@@ -758,12 +1028,25 @@ export interface RequestTelemetry {
 
 type RequestTelemetryListener = (telemetry: RequestTelemetry) => void;
 
+/**
+ * Shared immutable JSON header/body holders. The Response constructor copies
+ * headers, so reusing one Headers instance across responses is safe.
+ */
+const JSON_RESPONSE_HEADERS = new Headers({ 'Content-Type': 'application/json' });
+const NOT_FOUND_BODY = JSON.stringify({ statusCode: 404, message: 'Not Found' });
+const INTERNAL_ERROR_BODY = JSON.stringify({ statusCode: 500, message: 'Internal Server Error' });
+
 const telemetryListeners = new Set<RequestTelemetryListener>();
 
 /** Register a listener fired after every handled request (used by orbit-devtools). */
 export function onRequestTelemetry(listener: RequestTelemetryListener): () => void {
   telemetryListeners.add(listener);
   return () => telemetryListeners.delete(listener);
+}
+
+/** True when at least one telemetry listener is registered (hot-path gate). */
+export function hasRequestTelemetryListeners(): boolean {
+  return telemetryListeners.size > 0;
 }
 
 export function emitRequestTelemetry(telemetry: RequestTelemetry): void {
