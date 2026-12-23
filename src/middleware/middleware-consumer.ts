@@ -135,4 +135,3 @@ export function hasConfigureMethod(module: any): module is NestModule {
   return module && typeof module.configure === 'function';
 }
 
-export { RequestMethod };

@@ -212,7 +212,6 @@ function getProviderTokenOf(provider: Provider): InjectionToken | undefined {
   return undefined;
 }
 
-export { isAppEnhancerToken };
 
 export interface ModuleCompilerOptions {
   /**
